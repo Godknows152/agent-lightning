@@ -31,9 +31,9 @@ tools:
       auto_unload: false
       # Auto-unload restoration models after each sampling stage, reload before next.
       keep_models_loaded_between_sampling_steps: false
-      tool_registry_path: /home/LXJ/Python_Projects/Agent_Lightning/examples/image_restoration_multi_agent/config/tools.yaml
-      external_tools_root: /home/LXJ/Python_Projects/Agent_Lightning/External_Tools
-      restoration_entrypoint: /home/LXJ/Python_Projects/Agent_Lightning/examples/image_restoration_multi_agent/tool_runtime/restoration_entrypoint.py
+      tool_registry_path: config/tools.yaml
+      external_tools_root: ../../../../External_Tools
+      restoration_entrypoint: tool_runtime/restoration_entrypoint.py
       # Mark stop available in user-state prompts after one successful restoration call.
       prompt_min_stop_tool_calls: 1
 
@@ -41,8 +41,8 @@ tools:
       iqa_devices: [cuda:0, cuda:1]
       iqa_device: cuda:0
       normalize_iqa_scores: true
-      iqa_metric_config_path: /home/LXJ/Python_Projects/Agent_Lightning/examples/image_restoration_multi_agent/config/iqa_reward_v1.json
-      iqa_weight_map_path: /home/LXJ/Python_Projects/Agent_Lightning/examples/image_restoration_multi_agent/config/iqa_reward_v1.json
+      iqa_metric_config_path: config/iqa_reward_v1.json
+      iqa_weight_map_path: config/iqa_reward_v1.json
 
       reward_mode: marginal_efficiency_v1
       reward_scale: 4.0
@@ -65,22 +65,22 @@ tools:
             action:
               type: "string"
               enum:
-                - A_real_esrgan
-                - B_scunet
-                - C_retinexformer_fivek
-                - D_hvicidnet
-                - E_lightdiff
-                - F_turbo_rain
-                - G_s2former
-                - H_idt
-                - I_ridcp
-                - J_kanet
-                - K_turbo_snow
-                - L_snowmaster
-                - M_nafnet_denoise
-                - N_focalnet_dehaze
-                - O_focalnet_desnow
-                - P_mb_taylorformer_dehaze
+                - real_esrgan
+                - scunet
+                - retinexformer_fivek
+                - hvicidnet
+                - lightdiff
+                - turbo_rain
+                - s2former
+                - idt
+                - ridcp
+                - kanet
+                - turbo_snow
+                - snowmaster
+                - nafnet_denoise
+                - focalnet_dehaze
+                - focalnet_desnow
+                - mb_taylorformer_dehaze
                 - stop
           required:
             - action

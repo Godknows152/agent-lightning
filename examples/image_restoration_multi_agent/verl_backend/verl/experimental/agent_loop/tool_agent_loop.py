@@ -110,8 +110,10 @@ class AgentData:
 class ToolAgentLoop(AgentLoopBase):
     NO_TOOL_CALL_PENALTY = -10.0
     INVALID_TOOL_CALL_PENALTY = -10.0
-    MALFORMED_TOOL_CALL_PENALTY = -5.0
-    FORGED_ROLE_AFTER_TOOL_CALL_PENALTY = -1.0
+    MALFORMED_TOOL_CALL_PENALTY = -10.0
+    OUTPUT_FORMAT_PENALTY = -10.0
+    ACTION_POINT_NOT_FOUND_PENALTY = -5.0
+    FORGED_ROLE_AFTER_TOOL_CALL_PENALTY = OUTPUT_FORMAT_PENALTY
     TOOL_CALL_START_TOKEN = "<tool_call>"
     TOOL_CALL_END_TOKEN = "</tool_call>"
     TOOL_CALL_ATTEMPT_MARKERS = ("<tool_call", "</tool_call>", "<function=", "<parameter=")
@@ -254,22 +256,94 @@ class ToolAgentLoop(AgentLoopBase):
             agent_data.extra_fields["invalid_tool_call_response_length"] = response_len
 
     def _apply_malformed_tool_call_penalty(self, agent_data: AgentData, response_len: int) -> None:
-        """Apply the heavy penalty to an attempted tool call whose XML could not be parsed."""
+        """Apply one format penalty to an attempted tool call that could not be parsed."""
 
-        agent_data.tool_rewards.append(self.MALFORMED_TOOL_CALL_PENALTY)
-        response_text = self.tokenizer.decode(agent_data.response_ids)
+        self._apply_output_format_penalty(
+            agent_data,
+            reason="malformed_tool_call_xml",
+            response_len=response_len,
+            marks_invalid_tool=True,
+        )
+
+    def _apply_output_format_penalty(
+        self,
+        agent_data: AgentData,
+        *,
+        reason: str,
+        response_len: int,
+        model_response: str | None = None,
+        details: dict[str, Any] | None = None,
+        marks_invalid_tool: bool = False,
+    ) -> None:
+        """Apply at most one format penalty to the current assistant turn."""
+        penalized_turns = agent_data.extra_fields.setdefault("output_format_penalized_turns", [])
+        turn = int(agent_data.assistant_turns)
+        if turn in penalized_turns:
+            return
+        penalized_turns.append(turn)
+        agent_data.tool_rewards.append(self.OUTPUT_FORMAT_PENALTY)
+        agent_data.extra_fields["output_format_penalty"] = float(
+            agent_data.extra_fields.get("output_format_penalty", 0.0)
+        ) + self.OUTPUT_FORMAT_PENALTY
+        agent_data.extra_fields["output_format_penalty_applied"] = True
         self._record_penalty(
             agent_data,
-            reason="malformed_tool_call_xml",
-            value=self.MALFORMED_TOOL_CALL_PENALTY,
-            model_response=response_text,
-            details={"response_length": response_len},
+            reason=reason,
+            value=self.OUTPUT_FORMAT_PENALTY,
+            model_response=model_response or self.tokenizer.decode(agent_data.response_ids),
+            details={"response_length": response_len, **(details or {})},
         )
-        self._record_invalid_tool_call(
+        if marks_invalid_tool:
+            self._record_invalid_tool_call(
+                agent_data,
+                reason=reason,
+                penalty=self.OUTPUT_FORMAT_PENALTY,
+                response_len=response_len,
+            )
+
+    @classmethod
+    def _extract_thinking_text(cls, response_text: str) -> str | None:
+        """Extract thinking from a generated continuation with an implicit prompt prefix."""
+        close_tag = "</think>"
+        if response_text.count(close_tag) != 1:
+            return None
+
+        close_index = response_text.index(close_tag)
+        open_tag = "<think>"
+        open_count = response_text.count(open_tag)
+        if open_count > 1:
+            return None
+        if open_count == 1:
+            open_index = response_text.index(open_tag)
+            if open_index > close_index:
+                return None
+            return response_text[open_index + len(open_tag) : close_index]
+
+        # The chat template already emitted <think>; generated text starts inside it.
+        return response_text[:close_index]
+
+    @classmethod
+    def _has_valid_think_block(cls, response_text: str) -> bool:
+        """Return whether the generated continuation closes its implicit/explicit think block."""
+        return cls._extract_thinking_text(response_text) is not None
+
+    def _apply_action_point_penalty(self, agent_data: AgentData, response_text: str, action: str) -> None:
+        """Penalize a valid tool choice absent from a properly closed think block."""
+        thinking_text = self._extract_thinking_text(response_text)
+        if thinking_text is None:
+            return
+        if re.search(rf"(?<![A-Za-z0-9_]){re.escape(action)}(?![A-Za-z0-9_])", thinking_text, re.IGNORECASE):
+            return
+        agent_data.tool_rewards.append(self.ACTION_POINT_NOT_FOUND_PENALTY)
+        agent_data.extra_fields["action_point_not_found_penalty"] = float(
+            agent_data.extra_fields.get("action_point_not_found_penalty", 0.0)
+        ) + self.ACTION_POINT_NOT_FOUND_PENALTY
+        self._record_penalty(
             agent_data,
-            reason="malformed_tool_call_xml",
-            penalty=self.MALFORMED_TOOL_CALL_PENALTY,
-            response_len=response_len,
+            reason="action_not_found_in_thinking",
+            value=self.ACTION_POINT_NOT_FOUND_PENALTY,
+            model_response=response_text,
+            details={"action": action},
         )
 
     def _classify_restoration_turn_without_parsed_tool(
@@ -282,6 +356,23 @@ class ToolAgentLoop(AgentLoopBase):
 
         response_len = len(agent_data.response_ids)
         response_text = self.tokenizer.decode(agent_data.response_ids)
+        if int(agent_data.assistant_turns) in agent_data.extra_fields.get("output_format_penalized_turns", []):
+            self._record_invalid_tool_call(
+                agent_data,
+                reason="output_format_violation",
+                penalty=self.OUTPUT_FORMAT_PENALTY,
+                response_len=response_len,
+            )
+            return
+        if getattr(agent_data, "data_source", "") == "restoration" and not self._has_valid_think_block(response_text):
+            self._apply_output_format_penalty(
+                agent_data,
+                reason="unclosed_or_missing_think_block",
+                response_len=response_len,
+                model_response=response_text,
+                marks_invalid_tool=True,
+            )
+            return
         if any(marker in response_text for marker in self.TOOL_CALL_ATTEMPT_MARKERS):
             self._apply_malformed_tool_call_penalty(agent_data, response_len=response_len)
             return
@@ -329,7 +420,7 @@ class ToolAgentLoop(AgentLoopBase):
     def _apply_tool_call_format_guardrails(
         self, agent_data: AgentData, token_ids: list[int], log_probs: list[float] | None
     ) -> tuple[list[int], list[float] | None]:
-        """Trim after the first tool call and penalize only forged user/assistant role output."""
+        """Trim after the first tool call and penalize forged role output as malformed format."""
 
         if not token_ids:
             return token_ids, log_probs
@@ -349,16 +440,24 @@ class ToolAgentLoop(AgentLoopBase):
             after_tool_call = text[first_tool_call_end + len(self.TOOL_CALL_END_TOKEN) :]
             forged_role_match = self.FORGED_ROLE_AFTER_TOOL_CALL_PATTERN.search(after_tool_call)
 
-        if forged_role_match is not None:
-            penalty = self.FORGED_ROLE_AFTER_TOOL_CALL_PENALTY
-            agent_data.tool_rewards.append(penalty)
-            self._record_penalty(
-                agent_data,
-                reason="forged_user_or_assistant_role_after_tool_call",
-                value=penalty,
-                model_response=text,
-                details={"matched_role_marker": forged_role_match.group(0).strip()},
-            )
+        if has_complete_tool_call:
+            after_tool_call = text[first_tool_call_end + len(self.TOOL_CALL_END_TOKEN) :]
+            if after_tool_call.strip():
+                self._apply_output_format_penalty(
+                    agent_data,
+                    reason=(
+                        "forged_user_or_assistant_role_after_tool_call"
+                        if forged_role_match is not None
+                        else "trailing_output_after_tool_call"
+                    ),
+                    response_len=len(token_ids),
+                    model_response=text,
+                    details=(
+                        {"matched_role_marker": forged_role_match.group(0).strip()}
+                        if forged_role_match is not None
+                        else None
+                    ),
+                )
 
         keep_token_count = self._first_complete_tool_call_token_count(token_ids) if has_complete_tool_call else None
         if keep_token_count is None or keep_token_count >= len(token_ids):
@@ -559,7 +658,10 @@ class ToolAgentLoop(AgentLoopBase):
     def _append_current_history_feedback(
         self, agent_data: AgentData, tool_name: str, tool_metrics: dict[str, Any]
     ) -> None:
-        runtime_action = str(tool_metrics.get("action") or tool_name)
+        runtime_action_value = tool_metrics.get("action")
+        if not isinstance(runtime_action_value, str) or not runtime_action_value:
+            return
+        runtime_action = runtime_action_value
         if runtime_action == "stop":
             return
         model_action = tool_metrics.get("model_action")
@@ -744,6 +846,10 @@ class ToolAgentLoop(AgentLoopBase):
                 agent_data.extra_fields["reward_components"] = {
                     "no_tool_call_penalty": float(agent_data.extra_fields.get("no_tool_call_penalty", 0.0)),
                     "invalid_tool_call_penalty": float(agent_data.extra_fields.get("invalid_tool_call_penalty", 0.0)),
+                    "output_format_penalty": float(agent_data.extra_fields.get("output_format_penalty", 0.0)),
+                    "action_point_not_found_penalty": float(
+                        agent_data.extra_fields.get("action_point_not_found_penalty", 0.0)
+                    ),
                     "response_length": response_len,
                     "trajectory_repeat_penalty": trajectory_repeat_penalty,
                     "pure_image_restoration_reward": pure_image_reward,
@@ -890,6 +996,13 @@ class ToolAgentLoop(AgentLoopBase):
         generated_budget_exhausted = (
             not ignore_termination and self._generated_response_length(agent_data) >= self.max_generated_response_length
         )
+        if generated_budget_exhausted and getattr(agent_data, "data_source", "") == "restoration":
+            self._apply_output_format_penalty(
+                agent_data,
+                reason="generated_response_length_limit_reached",
+                response_len=len(agent_data.response_ids),
+                model_response=self.tokenizer.decode(agent_data.response_ids),
+            )
 
         # Extract tool calls against the same per-turn schemas that were sent
         # to the model. ALFWorld replaces the action enum after every state
@@ -914,6 +1027,29 @@ class ToolAgentLoop(AgentLoopBase):
         # processed and rewarded, rather than being silently discarded.
         at_max_assistant_turns = self.max_assistant_turns and agent_data.assistant_turns >= self.max_assistant_turns
         at_max_user_turns = self.max_user_turns and agent_data.user_turns >= self.max_user_turns
+
+        if getattr(agent_data, "data_source", "") == "restoration":
+            response_text = self.tokenizer.decode(agent_data.response_ids)
+            if not self._has_valid_think_block(response_text):
+                self._apply_output_format_penalty(
+                    agent_data,
+                    reason="unclosed_think_block",
+                    response_len=len(agent_data.response_ids),
+                    model_response=response_text,
+                    marks_invalid_tool=True,
+                )
+            elif agent_data.tool_calls:
+                for tool_call in agent_data.tool_calls:
+                    if tool_call.name != "restore_image":
+                        continue
+                    try:
+                        arguments = json.loads(tool_call.arguments)
+                    except (TypeError, json.JSONDecodeError):
+                        continue
+                    action = arguments.get("action") if isinstance(arguments, dict) else None
+                    if isinstance(action, str):
+                        self._apply_action_point_penalty(agent_data, response_text, action)
+                    break
 
         if agent_data.tool_calls:
             # If we are at max turns, still execute the tool call (e.g. "stop")
@@ -1142,6 +1278,46 @@ class ToolAgentLoop(AgentLoopBase):
             tool_name = tool_call.name
             tool_args = json.loads(tool_call.arguments)
             tool = active_tools[tool_name]
+            if getattr(agent_data, "data_source", "") == "restoration" and tool_name == "restore_image":
+                schema = getattr(getattr(tool, "tool_schema", None), "function", None)
+                parameters = getattr(schema, "parameters", None)
+                if not isinstance(tool_args, dict):
+                    penalty = self.INVALID_TOOL_CALL_PENALTY
+                    self._record_invalid_tool_call(agent_data, reason="invalid_argument_object", penalty=penalty)
+                    self._record_penalty(
+                        agent_data,
+                        reason="invalid_tool_arguments",
+                        value=penalty,
+                        model_response=self.tokenizer.decode(agent_data.response_ids),
+                        details={"tool_name": tool_name, "argument_type": type(tool_args).__name__},
+                    )
+                    return (
+                        ToolResponse(text="Error when executing tool: arguments must be a JSON object"),
+                        penalty,
+                        {"error": "invalid_argument_object", "skip_tool_call_reward": True},
+                    )
+                if parameters is not None:
+                    allowed = set(parameters.properties)
+                    required = set(parameters.required)
+                    supplied = set(tool_args)
+                    if supplied - allowed or required - supplied:
+                        bad_names = sorted((supplied - allowed) | (required - supplied))
+                        penalty = self.INVALID_TOOL_CALL_PENALTY
+                        self._record_invalid_tool_call(
+                            agent_data, reason="invalid_parameter_names", penalty=penalty
+                        )
+                        self._record_penalty(
+                            agent_data,
+                            reason="invalid_tool_parameter_names",
+                            value=penalty,
+                            model_response=self.tokenizer.decode(agent_data.response_ids),
+                            details={"parameter_names": bad_names},
+                        )
+                        return (
+                            ToolResponse(text=f"Error when executing tool: invalid parameter names {bad_names}"),
+                            penalty,
+                            {"error": "invalid_parameter_names", "skip_tool_call_reward": True},
+                        )
             instance_id = await self._get_or_create_tool_instance(tool_name, tool, tools_kwargs, agent_data)
             tool_execution_response, tool_reward, res = await tool.execute(
                 instance_id, tool_args, agent_data=agent_data
@@ -1163,13 +1339,19 @@ class ToolAgentLoop(AgentLoopBase):
                 )
         except json.JSONDecodeError as e:
             logger.warning("Error when executing tool: invalid tool arguments for '%s': %s", tool_call.name, e)
-            self._record_invalid_tool_call(agent_data, reason="invalid_json_arguments")
+            penalty = self.INVALID_TOOL_CALL_PENALTY
+            self._record_invalid_tool_call(agent_data, reason="invalid_json_arguments", penalty=penalty)
+            self._record_penalty(
+                agent_data,
+                reason="invalid_tool_arguments",
+                value=penalty,
+                model_response=self.tokenizer.decode(agent_data.response_ids),
+                details={"tool_name": tool_call.name},
+            )
             return (
-                ToolResponse(
-                    text=f"Error when executing tool: invalid tool arguments for '{tool_call.name}'",
-                ),
-                0.0,
-                {"skip_tool_call_reward": True},
+                ToolResponse(text=f"Error when executing tool: invalid tool arguments for '{tool_call.name}'"),
+                penalty,
+                {"error": "invalid_json_arguments", "skip_tool_call_reward": True},
             )
         except KeyError:
             logger.warning(f"Error when executing tool: unknown tool '{tool_call.name}'")
@@ -1209,7 +1391,11 @@ class ToolAgentLoop(AgentLoopBase):
                     text=f"Error when executing tool: {e}",
                 ),
                 0.0,
-                {"skip_tool_call_reward": True},
+                {
+                    "error": type(e).__name__,
+                    "error_message": str(e),
+                    "skip_tool_call_reward": True,
+                },
             )
 
         tool_response_text = tool_execution_response.text

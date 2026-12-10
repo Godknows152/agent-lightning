@@ -65,20 +65,18 @@ def ppo_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None)
         entropy = no_padding_2_padding(entropy, data)
     decision_action_sequence_entropy = model_output.get("decision_action_sequence_entropy", None)
     decision_action_normalized_entropy = model_output.get("decision_action_normalized_entropy", None)
-    decision_first_token_action_entropy = model_output.get("decision_first_token_action_entropy", None)
-    decision_first_token_normalized_entropy = model_output.get("decision_first_token_action_entropy_normalized", None)
-    decision_first_token_effective_action_count = model_output.get("decision_first_token_effective_action_count", None)
-    decision_first_token_legal_mass = model_output.get("decision_first_token_legal_mass", None)
-    first_token_entropy_coeff = float(
+    branch_entropy_coeff = float(
         tu.get_non_tensor_data(
             data=data,
-            key="decision_point_first_token_entropy_coeff",
-            default=getattr(config, "decision_point_first_token_entropy_coeff", 0.0),
+            key="decision_point_branch_entropy_coeff",
+            default=getattr(config, "decision_point_branch_entropy_coeff", 0.0),
         )
     )
-    if not math.isfinite(first_token_entropy_coeff) or first_token_entropy_coeff < 0.0:
-        raise ValueError("decision_point_first_token_entropy_coeff must be finite and non-negative")
-
+    if not math.isfinite(branch_entropy_coeff) or branch_entropy_coeff < 0.0:
+        raise ValueError("decision_point_branch_entropy_coeff must be finite and non-negative")
+    decision_branch_entropy = model_output.get("decision_branch_entropy", None)
+    decision_branch_normalized_entropy = model_output.get("decision_branch_entropy_normalized", None)
+    decision_branch_legal_mass = model_output.get("decision_branch_legal_mass", None)
     # global batch info for loss aggregation
     config.global_batch_info["dp_size"] = data["dp_size"]
     config.global_batch_info["batch_num_tokens"] = data["batch_num_tokens"]
@@ -122,60 +120,19 @@ def ppo_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None)
                 "current-policy decision action-sequence entropies are required when "
                 "decision_point_entropy_coeff is positive"
             )
-    decision_first_token_entropy_enabled = getattr(config, "decision_point_first_token_entropy_coeff", 0.0) > 0.0
-    first_token_entropy_gate_mode = getattr(config, "decision_point_first_token_entropy_gate", "none")
-    if first_token_entropy_gate_mode not in {
-        "none",
-        "positive_advantage",
-        "nonpositive_advantage",
-        "quality_validity",
-        "reverse_quality_validity",
-    }:
-        raise ValueError(
-            "decision_point_first_token_entropy_gate must be 'none', 'positive_advantage', "
-            "'nonpositive_advantage', 'quality_validity', or 'reverse_quality_validity'"
+    branch_entropy_enabled = branch_entropy_coeff > 0.0
+    batch_num_branch_trajectories = None
+    if branch_entropy_enabled:
+        if "decision_branch_found" not in data:
+            raise ValueError("decision_branch_found is required when decision_point_branch_entropy_coeff is positive")
+        fields.append("decision_branch_found")
+        batch_num_branch_trajectories = tu.get_non_tensor_data(
+            data=data, key="batch_num_branch_trajectories", default=None
         )
-    if decision_first_token_entropy_enabled and "decision_first_token_found" not in data:
-        raise ValueError(
-            "decision_first_token_found is required when decision_point_first_token_entropy_coeff is positive"
-        )
-    batch_num_decision_trajectories = None
-    first_token_entropy_gate_enabled = False
-    if decision_first_token_entropy_enabled:
-        fields.append("decision_first_token_found")
-        first_token_entropy_gate_enabled = first_token_entropy_gate_mode in {
-            "positive_advantage",
-            "nonpositive_advantage",
-            "quality_validity",
-            "reverse_quality_validity",
-        }
-        if first_token_entropy_gate_enabled:
-            if "decision_first_token_entropy_gate" not in data:
-                raise ValueError(
-                    "decision_first_token_entropy_gate is required when gated first-token entropy "
-                    "regularization is enabled"
-                )
-            fields.append("decision_first_token_entropy_gate")
-        batch_num_decision_trajectories = tu.get_non_tensor_data(
-            data=data,
-            key="batch_num_decision_trajectories",
-            default=None,
-        )
-        if batch_num_decision_trajectories is None:
-            raise ValueError("batch_num_decision_trajectories is required for decision first-token entropy")
-        if any(
-            value is None
-            for value in (
-                decision_first_token_action_entropy,
-                decision_first_token_normalized_entropy,
-                decision_first_token_effective_action_count,
-                decision_first_token_legal_mass,
-            )
-        ):
-            raise ValueError(
-                "current-policy first-token action entropy outputs are required when "
-                "decision_point_first_token_entropy_coeff is positive"
-            )
+        if batch_num_branch_trajectories is None:
+            raise ValueError("batch_num_branch_trajectories is required for decision branch entropy")
+        if any(value is None for value in (decision_branch_entropy, decision_branch_normalized_entropy, decision_branch_legal_mass)):
+            raise ValueError("current-policy branch entropy outputs are required when branch entropy is enabled")
     data = data.select(*fields).to_padded_tensor()
 
     response_mask = data["response_mask"].to(bool)
@@ -233,69 +190,21 @@ def ppo_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None)
             value=dp_action_sequence_entropy, aggregation=metric_aggregation
         )
 
-    # Average all valid decisions within each trajectory before the global valid-trajectory mean.
-    if decision_first_token_entropy_enabled:
-        first_token_found = data["decision_first_token_found"].to(torch.bool)
-        first_token_entropy_gate = None
-        if first_token_entropy_gate_enabled:
-            first_token_entropy_gate = data["decision_first_token_entropy_gate"].to(torch.float32)
-            if first_token_entropy_gate.ndim != 1 or first_token_entropy_gate.shape[0] != first_token_found.shape[0]:
-                raise ValueError("decision_first_token_entropy_gate must have shape [batch]")
-        local_decision_counts = first_token_found.sum(dim=-1)
-        local_valid_trajectories = local_decision_counts > 0
-
-        def global_trajectory_mean(
-            values: torch.Tensor,
-            trajectory_weights: torch.Tensor | None = None,
-            denominator: int | None = None,
-        ) -> torch.Tensor:
-            per_trajectory = (values * first_token_found).sum(dim=-1) / local_decision_counts.clamp(min=1)
-            if trajectory_weights is not None:
-                per_trajectory = per_trajectory * trajectory_weights
-            denominator = batch_num_decision_trajectories if denominator is None else denominator
-            if denominator <= 0:
-                return values.sum() * 0.0
-            return (
-                per_trajectory[local_valid_trajectories].sum()
-                / denominator
-                * config.global_batch_info["dp_size"]
-            )
-
-        if batch_num_decision_trajectories > 0:
-            first_token_normalized_entropy = global_trajectory_mean(decision_first_token_normalized_entropy)
-            regularized_first_token_entropy = first_token_normalized_entropy
-            if first_token_entropy_gate_enabled:
-                regularized_first_token_entropy = global_trajectory_mean(
-                    decision_first_token_normalized_entropy,
-                    first_token_entropy_gate,
-                    batch_num_decision_trajectories,
-                )
-                first_token_entropy_gate_ratio = (
-                    first_token_entropy_gate[local_valid_trajectories].sum()
-                    / batch_num_decision_trajectories
-                    * config.global_batch_info["dp_size"]
-                )
-            policy_loss -= first_token_entropy_coeff * regularized_first_token_entropy
-        else:
-            zero = log_prob.sum() * 0.0
-            first_token_normalized_entropy = zero
-            regularized_first_token_entropy = zero
-            if first_token_entropy_gate_enabled:
-                first_token_entropy_gate_ratio = zero
-
-        metrics["actor/decision_point_first_token_action_entropy_normalized"] = Metric(
-            value=first_token_normalized_entropy,
+    if branch_entropy_enabled:
+        branch_found = data["decision_branch_found"].to(torch.bool)
+        trajectory_node_counts = branch_found.sum(dim=(1, 2))
+        valid_branch_trajectories = trajectory_node_counts > 0
+        per_trajectory = (decision_branch_normalized_entropy * branch_found).sum(dim=(1, 2)) / trajectory_node_counts.clamp(min=1)
+        normalized_branch_entropy = per_trajectory[valid_branch_trajectories].sum() / max(batch_num_branch_trajectories, 1)
+        normalized_branch_entropy = normalized_branch_entropy * config.global_batch_info["dp_size"]
+        policy_loss -= branch_entropy_coeff * normalized_branch_entropy
+        metrics["actor/decision_point_branch_entropy_normalized"] = Metric(
+            value=normalized_branch_entropy, aggregation=metric_aggregation
+        )
+        metrics["actor/decision_point_branch_legal_mass"] = Metric(
+            value=(decision_branch_legal_mass * branch_found).sum() / branch_found.sum().clamp(min=1),
             aggregation=metric_aggregation,
         )
-        if first_token_entropy_gate_enabled:
-            metrics["actor/decision_point_first_token_gated_action_entropy_normalized"] = Metric(
-                value=regularized_first_token_entropy,
-                aggregation=metric_aggregation,
-            )
-            metrics["actor/decision_point_first_token_entropy_gate_ratio"] = Metric(
-                value=first_token_entropy_gate_ratio,
-                aggregation=metric_aggregation,
-            )
 
     # add kl loss
     if config.use_kl_loss:

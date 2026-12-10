@@ -1,0 +1,76 @@
+# Old-verl GRPO config for fog expert on 2 trainer GPUs (v4.1.4).
+# Fresh full-parameter run with branch entropy and Qwen thinking enabled.
+
+hydra:
+  searchpath:
+    - file://${oc.env:OLD_VERL_REPO_ROOT}/examples/image_restoration_multi_agent/old_verl_grpo/config
+    - file://${oc.env:OLD_VERL_REPO_ROOT}/examples/image_restoration_multi_agent/verl_backend/verl/trainer/config
+
+defaults:
+  - restoration_common_config_2gpu
+  - _self_
+
+data:
+  train_files:
+    - examples/image_restoration_multi_agent/old_verl_grpo/data/1208/fog_train.parquet
+  val_files:
+    - examples/image_restoration_multi_agent/old_verl_grpo/data/1208/fog_val.parquet
+  apply_chat_template_kwargs:
+    enable_thinking: true
+
+actor_rollout_ref:
+  model:
+    path: /home/LXJ/Python_Projects/Models/Qwen3.5-2B
+    # Start full-parameter actor and reference from the base model.
+    lora_adapter_path: null
+    lora_rank: 0
+    lora_alpha: 0
+    target_modules: []
+    reference_lora_adapter_path: null
+  rollout:
+    multi_turn:
+      tool_config_path: examples/image_restoration_multi_agent/old_verl_grpo/config/tool_config/v2/restoration_tool_config_2gpu.yaml
+  actor:
+    freeze_vision_tower: false
+    # Checkpoint resume is disabled for this fresh full-parameter run.
+    checkpoint:
+      load_contents: [optimizer, extra]
+      save_contents: [model, optimizer, extra]
+    # Keep the original 3e-5 cosine schedule.
+    optim:
+      lr: 3.0e-5
+      lr_scheduler_type: cosine
+      lr_warmup_steps_ratio: 0.05
+      min_lr_ratio: 0.1
+      num_cycles: 0.5
+    # Two-GPU microbatch; global PPO mini batch remains 8.
+    ppo_mini_batch_size: 8
+    ppo_micro_batch_size_per_gpu: 1
+    entropy_coeff: 0.0012
+    kl_loss_coef: 0.06
+    # Average normalized trie-branch entropy within each trajectory.
+    decision_point_entropy_coeff: 0.0
+    decision_point_branch_entropy_coeff: 0.008
+
+algorithm:
+  kl_ctrl:
+    kl_coef: 0.06
+
+trainer:
+  project_name: 1208RL
+  experiment_name: "1209"
+  resume_mode: disable
+  resume_from_path: null
+  # New isolated output for a fresh run.
+  default_local_dir: examples/image_restoration_multi_agent/old_verl_grpo/outputs/fog/v4.1.4/2gpu/1209
+  total_epochs: 4
+  total_training_steps: 248
+  ray_kwargs:
+    ray_init:
+      runtime_env:
+        env_vars:
+          SWANLAB_LOG_DIR: "${oc.env:OLD_VERL_REPO_ROOT}/examples/image_restoration_multi_agent/old_verl_grpo/outputs/fog/v4.1.4/2gpu/1209/swanlab"
+          VERL_LOG_DIR: "${oc.env:OLD_VERL_REPO_ROOT}/examples/image_restoration_multi_agent/old_verl_grpo/log/fog/v4.1.4/2gpu/1209"
+          RESTORATION_DISABLE_CUDNN: "1"
+          LD_LIBRARY_PATH: "/home/LXJ/anaconda3/envs/agent-lightning/lib/python3.12/site-packages/nvidia/cuda_runtime/lib:/home/LXJ/anaconda3/envs/agent-lightning/lib/python3.12/site-packages/torch/lib:/home/LXJ/anaconda3/envs/agent-lightning/lib/python3.12/site-packages/nvidia/cudnn/lib"
+          LD_PRELOAD: "/home/LXJ/anaconda3/envs/agent-lightning/lib/python3.12/site-packages/nvidia/cuda_runtime/lib/libcudart.so.12"

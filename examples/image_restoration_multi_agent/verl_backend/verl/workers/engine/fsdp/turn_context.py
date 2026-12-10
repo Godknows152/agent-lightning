@@ -144,7 +144,7 @@ def expand_turn_contexts(batch: TensorDict) -> tuple[TensorDict, torch.Tensor, t
 
         if _has_payload(multimodal):
             raise ValueError("Turn-context replay does not support non-empty multi_modal_inputs")
-    for key in ("decision_action_token_ids", "decision_first_token_ids"):
+    for key in ("decision_action_token_ids",):
         if key in batch:
             raise ValueError(f"Turn-context replay does not support {key}")
     records = batch["alfworld_turn_contexts"]

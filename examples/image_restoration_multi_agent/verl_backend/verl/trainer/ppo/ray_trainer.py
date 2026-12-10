@@ -42,7 +42,6 @@ from verl.trainer.config import AlgoConfig
 from verl.trainer.distillation.losses import is_distillation_enabled
 from verl.trainer.ppo import core_algos
 from verl.trainer.ppo.core_algos import AdvantageEstimator, agg_loss
-from verl.trainer.ppo.first_token_entropy_schedule import get_first_token_entropy_coeff
 from verl.trainer.ppo.metric_utils import (
     apply_restoration_action_rarity_reward,
     compute_data_metrics,
@@ -59,7 +58,7 @@ from verl.trainer.ppo.restoration_action_entropy import (
     FIRST_TURN_RESTORATION_ACTIONS,
     find_first_restoration_action,
     find_restoration_decision_in_assistant_turn,
-    tokenize_action_first_tokens,
+    locate_restoration_action_branches,
     tokenize_action_surfaces,
 )
 from verl.trainer.ppo.reward import extract_reward
@@ -302,203 +301,7 @@ def compute_advantage(
     return data
 
 
-def _compute_positive_advantage_entropy_gate(
-    advantages: torch.Tensor,
-    response_mask: torch.Tensor,
-) -> torch.Tensor:
-    """Return a trajectory gate that is active only for positive outcome advantage."""
 
-    if advantages.ndim != 2 or response_mask.ndim != 2 or advantages.shape != response_mask.shape:
-        raise ValueError("advantages and response_mask must have identical [batch, response_length] shapes")
-
-    mask = response_mask.to(device=advantages.device, dtype=torch.bool)
-    response_lengths = mask.sum(dim=-1)
-    trajectory_advantages = (advantages * mask).sum(dim=-1) / response_lengths.clamp(min=1)
-    return (trajectory_advantages.detach() > 0) & response_lengths.gt(0)
-
-
-def _compute_nonpositive_advantage_entropy_gate(
-    advantages: torch.Tensor,
-    response_mask: torch.Tensor,
-) -> torch.Tensor:
-    """Return a trajectory gate that is active for non-positive mean advantage."""
-
-    if advantages.ndim != 2 or response_mask.ndim != 2 or advantages.shape != response_mask.shape:
-        raise ValueError("advantages and response_mask must have identical [batch, response_length] shapes")
-
-    mask = response_mask.to(device=advantages.device, dtype=torch.bool)
-    response_lengths = mask.sum(dim=-1)
-    trajectory_advantages = (advantages * mask).sum(dim=-1) / response_lengths.clamp(min=1)
-    return (trajectory_advantages.detach() <= 0) & response_lengths.gt(0)
-
-
-_QUALITY_GATE_INVALID_PENALTY_REASONS = frozenset(
-    {
-        "no_tool_call",
-        "malformed_tool_call_xml",
-        "invalid_restoration_action",
-        "unknown_tool_name",
-        "forged_user_or_assistant_role_after_tool_call",
-    }
-)
-
-
-def _compute_quality_validity_entropy_gate(
-    advantages: torch.Tensor,
-    response_mask: torch.Tensor,
-    non_tensor_batch: dict[str, Any],
-    *,
-    min_pure_image_reward: float = 0.0,
-    max_repeated_actions: int = 1,
-) -> torch.Tensor:
-    """Gate entropy to relatively good, improving, and valid trajectories.
-
-    The advantage condition preserves the GRPO relative-quality signal, while the
-    pure-image and penalty conditions prevent entropy from reinforcing trajectories
-    that only win their group because all candidates are poor or malformed.
-    """
-
-    if advantages.ndim != 2 or response_mask.ndim != 2 or advantages.shape != response_mask.shape:
-        raise ValueError("advantages and response_mask must have identical [batch, response_length] shapes")
-    if not np.isfinite(min_pure_image_reward):
-        raise ValueError("min_pure_image_reward must be finite")
-    if max_repeated_actions < 0:
-        raise ValueError("max_repeated_actions must be non-negative")
-
-    batch_size = advantages.shape[0]
-    mask = response_mask.to(device=advantages.device, dtype=torch.bool)
-    response_lengths = mask.sum(dim=-1)
-    trajectory_advantages = (advantages * mask).sum(dim=-1) / response_lengths.clamp(min=1)
-    positive_advantage = trajectory_advantages.detach() > 0
-
-    pure_image_values = non_tensor_batch.get("pure_image_restoration_reward")
-    quality_mask = np.zeros(batch_size, dtype=np.bool_)
-    if pure_image_values is not None:
-        values = np.asarray(pure_image_values, dtype=object)
-        if values.shape == ():
-            values = np.full(batch_size, values.item(), dtype=object)
-        if len(values) != batch_size:
-            raise ValueError(
-                "Expected pure_image_restoration_reward length "
-                f"{batch_size}, got {len(values)}"
-            )
-        for index, value in enumerate(values):
-            try:
-                numeric_value = float(value)
-            except (TypeError, ValueError):
-                continue
-            quality_mask[index] = np.isfinite(numeric_value) and numeric_value > min_pure_image_reward
-
-    invalid_trajectory = np.zeros(batch_size, dtype=np.bool_)
-    repeated_action_counts = np.zeros(batch_size, dtype=np.int64)
-    penalty_values = non_tensor_batch.get("penalty_records")
-    if penalty_values is not None:
-        records = np.asarray(penalty_values, dtype=object)
-        if records.shape == ():
-            records = np.full(batch_size, records.item(), dtype=object)
-        if len(records) != batch_size:
-            raise ValueError(f"Expected penalty_records length {batch_size}, got {len(records)}")
-        for index, trajectory_records in enumerate(records):
-            if not isinstance(trajectory_records, (list, tuple, np.ndarray)):
-                continue
-            for record in trajectory_records:
-                if not isinstance(record, dict):
-                    continue
-                reason = str(record.get("reason", "")).strip()
-                try:
-                    occurrences = max(1, int(record.get("occurrences", 1)))
-                except (TypeError, ValueError):
-                    occurrences = 1
-                if reason in _QUALITY_GATE_INVALID_PENALTY_REASONS:
-                    invalid_trajectory[index] = True
-                if reason == "repeated_restoration_action":
-                    repeated_action_counts[index] += occurrences
-
-    quality = torch.as_tensor(quality_mask, dtype=torch.bool, device=advantages.device)
-    valid = torch.as_tensor(~invalid_trajectory, dtype=torch.bool, device=advantages.device)
-    repeats_ok = torch.as_tensor(
-        repeated_action_counts <= max_repeated_actions,
-        dtype=torch.bool,
-        device=advantages.device,
-    )
-    return positive_advantage & quality & valid & repeats_ok & response_lengths.gt(0)
-
-
-def _compute_reverse_quality_validity_entropy_gate(
-    advantages: torch.Tensor,
-    response_mask: torch.Tensor,
-    non_tensor_batch: dict[str, Any],
-    *,
-    min_pure_image_reward: float = 0.0,
-    max_repeated_actions: int = 1,
-) -> torch.Tensor:
-    """Open entropy on relative or image-quality failure while retaining validity checks."""
-
-    if advantages.ndim != 2 or response_mask.ndim != 2 or advantages.shape != response_mask.shape:
-        raise ValueError("advantages and response_mask must have identical [batch, response_length] shapes")
-    if not np.isfinite(min_pure_image_reward):
-        raise ValueError("min_pure_image_reward must be finite")
-    if max_repeated_actions < 0:
-        raise ValueError("max_repeated_actions must be non-negative")
-
-    batch_size = advantages.shape[0]
-    mask = response_mask.to(device=advantages.device, dtype=torch.bool)
-    response_lengths = mask.sum(dim=-1)
-    trajectory_advantages = (advantages * mask).sum(dim=-1) / response_lengths.clamp(min=1)
-    nonpositive_advantage = trajectory_advantages.detach() <= 0
-
-    pure_image_values = non_tensor_batch.get("pure_image_restoration_reward")
-    quality_failure_mask = np.zeros(batch_size, dtype=np.bool_)
-    if pure_image_values is not None:
-        values = np.asarray(pure_image_values, dtype=object)
-        if values.shape == ():
-            values = np.full(batch_size, values.item(), dtype=object)
-        if len(values) != batch_size:
-            raise ValueError(
-                "Expected pure_image_restoration_reward length "
-                f"{batch_size}, got {len(values)}"
-            )
-        for index, value in enumerate(values):
-            try:
-                numeric_value = float(value)
-            except (TypeError, ValueError):
-                continue
-            quality_failure_mask[index] = np.isfinite(numeric_value) and numeric_value <= min_pure_image_reward
-
-    invalid_trajectory = np.zeros(batch_size, dtype=np.bool_)
-    repeated_action_counts = np.zeros(batch_size, dtype=np.int64)
-    penalty_values = non_tensor_batch.get("penalty_records")
-    if penalty_values is not None:
-        records = np.asarray(penalty_values, dtype=object)
-        if records.shape == ():
-            records = np.full(batch_size, records.item(), dtype=object)
-        if len(records) != batch_size:
-            raise ValueError(f"Expected penalty_records length {batch_size}, got {len(records)}")
-        for index, trajectory_records in enumerate(records):
-            if not isinstance(trajectory_records, (list, tuple, np.ndarray)):
-                continue
-            for record in trajectory_records:
-                if not isinstance(record, dict):
-                    continue
-                reason = str(record.get("reason", "")).strip()
-                try:
-                    occurrences = max(1, int(record.get("occurrences", 1)))
-                except (TypeError, ValueError):
-                    occurrences = 1
-                if reason in _QUALITY_GATE_INVALID_PENALTY_REASONS:
-                    invalid_trajectory[index] = True
-                if reason == "repeated_restoration_action":
-                    repeated_action_counts[index] += occurrences
-
-    valid = torch.as_tensor(~invalid_trajectory, dtype=torch.bool, device=advantages.device)
-    repeats_ok = torch.as_tensor(
-        repeated_action_counts <= max_repeated_actions,
-        dtype=torch.bool,
-        device=advantages.device,
-    )
-    quality_failure = torch.as_tensor(quality_failure_mask, dtype=torch.bool, device=advantages.device)
-    response_exists = response_lengths.gt(0)
-    return (nonpositive_advantage | quality_failure) & valid & repeats_ok & response_exists
 
 
 class RayPPOTrainer:
@@ -1830,32 +1633,36 @@ class RayPPOTrainer:
             "decision_action_found": found,
         }, found_rate
 
-    def _compute_decision_first_token_metadata(
+    def _compute_decision_branch_entropy_metadata(
         self,
         batch: DataProto,
     ) -> tuple[dict[str, torch.Tensor], dict[str, float]]:
-        """Build context-specific legal first-token metadata for every assistant turn."""
+        """Align sampled legal-action trie branches for every restoration turn."""
 
         responses = batch.batch["responses"]
         response_masks = batch.batch["response_mask"]
         attention_mask = batch.batch["attention_mask"]
-        prompt_width = batch.batch["prompts"].shape[1]
+        prompts = batch.batch["prompts"]
+        prompt_width = prompts.shape[1]
         bsz, _ = responses.shape
 
-        sample_points: list[list[tuple[int, list[int], int]]] = []
+        sample_turns: list[list[list[dict[str, object]]]] = []
         expected_turn_count = 0
-        found_count = 0
-        collision_count = 0
+        matched_turn_count = 0
+        branch_node_count = 0
+        status_counts: dict[str, int] = {}
         valid_trajectory_count = 0
 
         for sample_index in range(bsz):
+            prompt_len = int(attention_mask[sample_index, :prompt_width].sum().item())
+            prompt_ids = prompts[sample_index, -prompt_len:].detach().cpu().tolist() if prompt_len else []
             actual_len = int(attention_mask[sample_index, prompt_width:].sum().item())
-            sample_response_ids = responses[sample_index, :actual_len].detach().cpu().tolist()
-            sample_response_mask = response_masks[sample_index, :actual_len].detach().cpu().tolist()
+            response_ids = responses[sample_index, :actual_len].detach().cpu().tolist()
+            response_mask = response_masks[sample_index, :actual_len].detach().cpu().tolist()
 
             generated_spans: list[tuple[int, int]] = []
             span_start = None
-            for token_index, is_model_token in enumerate(sample_response_mask):
+            for token_index, is_model_token in enumerate(response_mask):
                 if int(is_model_token) == 1 and span_start is None:
                     span_start = token_index
                 elif int(is_model_token) != 1 and span_start is not None:
@@ -1865,102 +1672,82 @@ class RayPPOTrainer:
                 generated_spans.append((span_start, actual_len))
 
             expected_turn_count += len(generated_spans)
-            points: list[tuple[int, list[int], int]] = []
-            for turn_index, (turn_start, turn_end) in enumerate(generated_spans):
-                turn_ids = sample_response_ids[turn_start:turn_end]
-                turn_text = self.tokenizer.decode(turn_ids, skip_special_tokens=False)
-                legal_actions = FIRST_TURN_RESTORATION_ACTIONS if turn_index == 0 else ALL_TURN_RESTORATION_ACTIONS
-                decision = find_restoration_decision_in_assistant_turn(
-                    turn_text,
-                    legal_actions=legal_actions,
-                )
-                if decision is None:
-                    continue
-
-                action_char_start, _ = decision
-                encoding = self.tokenizer(turn_text, return_offsets_mapping=True, add_special_tokens=False)
-                offsets = encoding["offset_mapping"]
-                decision_turn_token_index = None
-                candidate_leading_text = ""
-                for turn_token_index, (char_start, char_end) in enumerate(offsets):
-                    if char_start <= action_char_start < char_end or char_start == action_char_start:
-                        decision_turn_token_index = turn_token_index
-                        candidate_leading_text = turn_text[char_start:action_char_start]
-                        break
-                if decision_turn_token_index is None or decision_turn_token_index >= len(turn_ids):
-                    continue
-
-                first_token_ids = tokenize_action_first_tokens(
+            turns: list[list[dict[str, object]]] = []
+            for turn_start, turn_end in generated_spans:
+                turn_ids = response_ids[turn_start:turn_end]
+                alignment = locate_restoration_action_branches(
                     self.tokenizer,
-                    leading_text=candidate_leading_text,
-                    actions=legal_actions,
+                    context_ids=[*prompt_ids, *response_ids[:turn_start]],
+                    assistant_turn_ids=turn_ids,
+                    legal_actions=ALL_TURN_RESTORATION_ACTIONS,
                 )
-                duplicate_count = len(first_token_ids) - len(set(first_token_ids))
-                if duplicate_count:
-                    collision_count += duplicate_count
+                status = str(alignment.get("status", "unknown"))
+                status_counts[status] = status_counts.get(status, 0) + 1
+                nodes = alignment.get("nodes", [])
+                if status != "matched" or not nodes:
                     continue
+                turn_nodes: list[dict[str, object]] = []
+                for node in nodes:
+                    position = int(node["position"])
+                    token_ids = [int(token_id) for token_id in node["token_ids"]]
+                    if position < 0 or position >= len(turn_ids) or len(token_ids) < 2:
+                        turn_nodes = []
+                        break
+                    turn_nodes.append({
+                        "response_index": turn_start + position,
+                        "token_ids": token_ids,
+                    })
+                if turn_nodes:
+                    turns.append(turn_nodes)
+                    matched_turn_count += 1
+                    branch_node_count += len(turn_nodes)
 
-                points.append(
-                    (
-                        turn_start + decision_turn_token_index,
-                        first_token_ids,
-                        len(legal_actions),
-                    )
-                )
-
-            if points:
+            if turns:
                 valid_trajectory_count += 1
-            found_count += len(points)
-            sample_points.append(points)
+            sample_turns.append(turns)
 
-        max_points = max((len(points) for points in sample_points), default=0)
-        max_points = max(max_points, 1)
-        max_actions = len(ALL_TURN_RESTORATION_ACTIONS)
-        response_indices = torch.zeros(bsz, max_points, dtype=torch.long, device=responses.device)
-        first_token_ids = torch.zeros(bsz, max_points, max_actions, dtype=responses.dtype, device=responses.device)
-        legal_action_mask = torch.zeros_like(first_token_ids, dtype=torch.bool)
-        found = torch.zeros(bsz, max_points, dtype=torch.bool, device=responses.device)
-
-        for sample_index, points in enumerate(sample_points):
-            for point_index, (response_index, token_ids, action_count) in enumerate(points):
-                response_indices[sample_index, point_index] = response_index
-                first_token_ids[sample_index, point_index, :action_count] = torch.tensor(
-                    token_ids,
-                    dtype=responses.dtype,
-                    device=responses.device,
-                )
-                legal_action_mask[sample_index, point_index, :action_count] = True
-                found[sample_index, point_index] = True
+        max_turns = max((len(turns) for turns in sample_turns), default=0)
+        max_turns = max(max_turns, 1)
+        max_nodes = max((len(turn) for turns in sample_turns for turn in turns), default=0)
+        max_nodes = max(max_nodes, 1)
+        max_candidates = max(
+            (len(node["token_ids"]) for turns in sample_turns for turn in turns for node in turn),
+            default=2,
+        )
+        response_indices = torch.zeros(bsz, max_turns, max_nodes, dtype=torch.long, device=responses.device)
+        candidate_token_ids = torch.zeros(
+            bsz, max_turns, max_nodes, max_candidates, dtype=responses.dtype, device=responses.device
+        )
+        candidate_mask = torch.zeros_like(candidate_token_ids, dtype=torch.bool)
+        found = torch.zeros(bsz, max_turns, max_nodes, dtype=torch.bool, device=responses.device)
+        for sample_index, turns in enumerate(sample_turns):
+            for turn_index, nodes in enumerate(turns):
+                for node_index, node in enumerate(nodes):
+                    ids = node["token_ids"]
+                    response_indices[sample_index, turn_index, node_index] = int(node["response_index"])
+                    candidate_token_ids[sample_index, turn_index, node_index, :len(ids)] = torch.tensor(
+                        ids, dtype=responses.dtype, device=responses.device
+                    )
+                    candidate_mask[sample_index, turn_index, node_index, :len(ids)] = True
+                    found[sample_index, turn_index, node_index] = True
 
         metrics = {
-            "actor/decision_point_first_token_found_rate": found_count / max(expected_turn_count, 1),
+            "actor/decision_branch_entropy_matched_turn_rate": matched_turn_count / max(expected_turn_count, 1),
+            "actor/decision_branch_entropy_nodes_per_trajectory": branch_node_count / max(bsz, 1),
         }
+        for status, count in status_counts.items():
+            metrics[f"actor/decision_branch_entropy_status/{status}"] = float(count)
         return {
-            "decision_first_token_response_index": response_indices,
-            "decision_first_token_ids": first_token_ids,
-            "decision_first_token_legal_mask": legal_action_mask,
-            "decision_first_token_found": found,
+            "decision_branch_response_index": response_indices,
+            "decision_branch_candidate_token_ids": candidate_token_ids,
+            "decision_branch_candidate_mask": candidate_mask,
+            "decision_branch_found": found,
         }, metrics
 
-    def _get_first_token_entropy_coeff(self) -> float:
-        """Resolve the first-token entropy coefficient for the current global step."""
+    def _get_branch_entropy_coeff(self) -> float:
+        """Return the fixed trie-branch entropy coefficient from actor config."""
 
-        actor_config = self.config.actor_rollout_ref.actor
-        return get_first_token_entropy_coeff(
-            step=int(self.global_steps),
-            total_steps=int(self.total_training_steps),
-            start=float(actor_config.decision_point_first_token_entropy_coeff),
-            end=getattr(actor_config, "decision_point_first_token_entropy_coeff_end", None),
-            schedule=getattr(actor_config, "decision_point_first_token_entropy_schedule", "constant"),
-            start_ratio=float(getattr(actor_config, "decision_point_first_token_entropy_start_ratio", 0.0)),
-            ramp_ratio=float(getattr(actor_config, "decision_point_first_token_entropy_ramp_ratio", 0.05)),
-            stable_end_ratio=float(
-                getattr(actor_config, "decision_point_first_token_entropy_stable_end_ratio", 0.20)
-            ),
-            decay_end_ratio=float(
-                getattr(actor_config, "decision_point_first_token_entropy_decay_end_ratio", 0.85)
-            ),
-        )
+        return float(self.config.actor_rollout_ref.actor.decision_point_branch_entropy_coeff)
 
     def _update_actor(self, batch: DataProto) -> DataProto:
         rollout_config = self.config.actor_rollout_ref.rollout
@@ -1984,14 +1771,14 @@ class RayPPOTrainer:
         ppo_epochs = self.config.actor_rollout_ref.actor.ppo_epochs
         seed = self.config.actor_rollout_ref.actor.data_loader_seed
         shuffle = self.config.actor_rollout_ref.actor.shuffle
-        scheduled_first_token_entropy_coeff = batch.meta_info.get(
-            "decision_point_first_token_entropy_coeff",
-            self.config.actor_rollout_ref.actor.decision_point_first_token_entropy_coeff,
+        branch_entropy_coeff = batch.meta_info.get(
+            "decision_point_branch_entropy_coeff",
+            getattr(self.config.actor_rollout_ref.actor, "decision_point_branch_entropy_coeff", 0.0),
         )
         tu.assign_non_tensor(
             batch_td,
             calculate_entropy=calculate_entropy,
-            decision_point_first_token_entropy_coeff=float(scheduled_first_token_entropy_coeff),
+            decision_point_branch_entropy_coeff=float(branch_entropy_coeff),
             decision_point_entropy_candidate_micro_batch_size=(
                 self.config.actor_rollout_ref.actor.decision_point_entropy_candidate_micro_batch_size
             ),
@@ -2306,64 +2093,6 @@ class RayPPOTrainer:
                             config=self.config.algorithm,
                         )
 
-                        first_token_entropy_gate = getattr(
-                            self.config.actor_rollout_ref.actor,
-                            "decision_point_first_token_entropy_gate",
-                            "none",
-                        )
-                        first_token_entropy_coeff_enabled = (
-                            self.config.actor_rollout_ref.actor.decision_point_first_token_entropy_coeff > 0.0
-                        )
-                        if first_token_entropy_coeff_enabled and first_token_entropy_gate in {
-                            "positive_advantage",
-                            "nonpositive_advantage",
-                            "quality_validity",
-                            "reverse_quality_validity",
-                        }:
-                            if first_token_entropy_gate == "positive_advantage":
-                                entropy_gate = _compute_positive_advantage_entropy_gate(
-                                    batch.batch["advantages"],
-                                    batch.batch["response_mask"],
-                                )
-                            elif first_token_entropy_gate == "nonpositive_advantage":
-                                entropy_gate = _compute_nonpositive_advantage_entropy_gate(
-                                    batch.batch["advantages"],
-                                    batch.batch["response_mask"],
-                                )
-                            elif first_token_entropy_gate == "reverse_quality_validity":
-                                entropy_gate = _compute_reverse_quality_validity_entropy_gate(
-                                    batch.batch["advantages"],
-                                    batch.batch["response_mask"],
-                                    batch.non_tensor_batch,
-                                    min_pure_image_reward=float(
-                                        self.config.actor_rollout_ref.actor.get(
-                                            "decision_point_first_token_entropy_min_pure_image_reward", 0.0
-                                        )
-                                    ),
-                                    max_repeated_actions=int(
-                                        self.config.actor_rollout_ref.actor.get(
-                                            "decision_point_first_token_entropy_max_repeated_actions", 1
-                                        )
-                                    ),
-                                )
-                            else:
-                                entropy_gate = _compute_quality_validity_entropy_gate(
-                                    batch.batch["advantages"],
-                                    batch.batch["response_mask"],
-                                    batch.non_tensor_batch,
-                                    min_pure_image_reward=float(
-                                        self.config.actor_rollout_ref.actor.get(
-                                            "decision_point_first_token_entropy_min_pure_image_reward", 0.0
-                                        )
-                                    ),
-                                    max_repeated_actions=int(
-                                        self.config.actor_rollout_ref.actor.get(
-                                            "decision_point_first_token_entropy_max_repeated_actions", 1
-                                        )
-                                    ),
-                                )
-                            batch.batch["decision_first_token_entropy_gate"] = entropy_gate
-
                         action_rarity_reward_coeff = float(self.config.algorithm.get("action_rarity_reward_coeff", 0.0))
                         if not np.isfinite(action_rarity_reward_coeff) or action_rarity_reward_coeff < 0:
                             raise ValueError("action_rarity_reward_coeff must be finite and non-negative")
@@ -2399,9 +2128,9 @@ class RayPPOTrainer:
                         # Still in critic warmup, only update weights to wake up rollout replicas.
                         self.checkpoint_manager.update_weights(self.global_steps)
                     else:
-                        first_token_entropy_coeff = self._get_first_token_entropy_coeff()
-                        batch.meta_info["decision_point_first_token_entropy_coeff"] = first_token_entropy_coeff
-                        metrics["actor/decision_point_first_token_entropy_coeff"] = first_token_entropy_coeff
+                        branch_entropy_coeff = self._get_branch_entropy_coeff()
+                        batch.meta_info["decision_point_branch_entropy_coeff"] = branch_entropy_coeff
+                        metrics["actor/decision_point_branch_entropy_coeff"] = branch_entropy_coeff
 
                         # Build full legal-action branches at the first thinking decision point.
                         if self.config.actor_rollout_ref.actor.decision_point_entropy_coeff > 0.0:
@@ -2409,9 +2138,9 @@ class RayPPOTrainer:
                             batch.batch.update(decision_metadata)
                             metrics["actor/decision_point_found_rate"] = _dp_found_rate
 
-                        # Build 16/17-way first-token metadata for every thinking decision point.
-                        if self.config.actor_rollout_ref.actor.decision_point_first_token_entropy_coeff > 0.0:
-                            decision_metadata, decision_metrics = self._compute_decision_first_token_metadata(batch)
+                        # Build sampled-path trie branch nodes for the restoration action entropy term.
+                        if branch_entropy_coeff > 0.0:
+                            decision_metadata, decision_metrics = self._compute_decision_branch_entropy_metadata(batch)
                             batch.batch.update(decision_metadata)
                             metrics.update(decision_metrics)
 

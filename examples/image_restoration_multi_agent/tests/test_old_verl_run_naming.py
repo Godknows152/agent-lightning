@@ -78,11 +78,13 @@ def test_all_versioned_launchers_isolate_training_and_tool_logs() -> None:
             assert expected_output_dir in config_content, config
             if version == "v4.1.2":
                 peak_coeff = 0.006 if expert == "fog" else 0.008
-                assert f"decision_point_first_token_entropy_coeff: {peak_coeff}" in config_content, config
-                assert f"decision_point_first_token_entropy_coeff_end: {peak_coeff * 0.1:.4f}" in config_content, config
-                assert "decision_point_first_token_entropy_ramp_ratio: 0.05" in config_content, config
-                assert "decision_point_first_token_entropy_stable_end_ratio: 0.05" in config_content, config
-                assert "decision_point_first_token_entropy_decay_end_ratio: 1.00" in config_content, config
+                assert f"decision_point_branch_entropy_coeff: {peak_coeff}" in config_content, config
+                assert "decision_point_branch_entropy_schedule:" not in config_content, config
+                assert "decision_point_branch_entropy_coeff_end:" not in config_content, config
+                assert "decision_point_branch_entropy_start_ratio:" not in config_content, config
+                assert "decision_point_branch_entropy_ramp_ratio:" not in config_content, config
+                assert "decision_point_branch_entropy_stable_end_ratio:" not in config_content, config
+                assert "decision_point_branch_entropy_decay_end_ratio:" not in config_content, config
                 assert 'VERSION="v4.1.2"' in content, launcher
                 assert 'CONFIG_VERSION="v4.1.2"' in content, launcher
 
@@ -119,11 +121,13 @@ def test_two_gpu_configs_keep_outputs_logs_and_swanlab_under_two_gpu_subdirector
             assert f'experiment_name: "{expert}_{version}"' in content, config
             if version == "v4.1.2":
                 peak_coeff = 0.006 if expert == "fog" else 0.008
-                assert f"decision_point_first_token_entropy_coeff: {peak_coeff}" in content, config
-                assert f"decision_point_first_token_entropy_coeff_end: {peak_coeff * 0.1:.4f}" in content, config
-                assert "decision_point_first_token_entropy_ramp_ratio: 0.05" in content, config
-                assert "decision_point_first_token_entropy_stable_end_ratio: 0.05" in content, config
-                assert "decision_point_first_token_entropy_decay_end_ratio: 1.00" in content, config
+                assert f"decision_point_branch_entropy_coeff: {peak_coeff}" in content, config
+                assert "decision_point_branch_entropy_schedule:" not in content, config
+                assert "decision_point_branch_entropy_coeff_end:" not in content, config
+                assert "decision_point_branch_entropy_start_ratio:" not in content, config
+                assert "decision_point_branch_entropy_ramp_ratio:" not in content, config
+                assert "decision_point_branch_entropy_stable_end_ratio:" not in content, config
+                assert "decision_point_branch_entropy_decay_end_ratio:" not in content, config
             assert f"old_verl_grpo/outputs/{expert}/{version}/2gpu" in content, config
             assert (
                 f"old_verl_grpo/outputs/{expert}/{version}/2gpu/swanlab" in content

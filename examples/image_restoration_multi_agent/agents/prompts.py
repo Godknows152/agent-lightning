@@ -117,13 +117,12 @@ clearly supports it. Your objective is to maximize the quality of the historical
 best image.
 
 Rules:
-1. Call restore_image exactly once.
-2. The action argument must be one enum value from the supplied tool schema.
-3. {stop_rule}
-4. Do not output natural language before or after the tool call.
-5. Do not claim an action improved the image before receiving the next IQA result.
-6. Avoid repeating an action that already degraded quality unless later evidence justifies it.
-7. Do not diagnose again, change experts, or delegate the decision to another agent."""
+1. Call restore_image exactly once with one non-stop canonical action from the supplied schema.
+2. {stop_rule}
+3. Do not output any other natural language outside the <think> block.
+4. Do not claim an action improved the image before receiving the next IQA result.
+5. Avoid repeating an action that already degraded quality unless later evidence justifies it.
+6. Do not diagnose again, change experts, or delegate the decision to another agent."""
 
 
 def build_expert_single_step_sft_system_prompt(
@@ -142,10 +141,10 @@ tool's common purpose does not restrict when it may be selected, so choose only 
 observed image content and the learned policy.
 
 Rules:
-1. Call restore_image exactly once.
-2. The action argument must be one enum value from the supplied tool schema.
-3. Do not output stop on the first assistant turn. On later turns, follow the current
-   user message to determine whether stop is available."""
+1. Choose one non-stop canonical action on the first assistant turn; on later turns, follow the current user message to determine whether stop is available.
+2. Call restore_image exactly once with the chosen schema action.
+3. Keep all natural language inside the <think> block and use exactly one tool call.
+4. Do not claim an action improved the image before receiving the next IQA result."""
 
 
 def build_expert_single_step_sft_user_prompt() -> str:
@@ -164,5 +163,6 @@ def build_expert_state_prompt(
         f"{history_feedback}\n\n"
         "Do not reuse any restoration action already listed in the history.\n\n"
         "Select the next restoration action for the current image. Respond with exactly one "
-        "<tool_call> block following the system instructions, with no extra text."
+        "<tool_call> block following the system instructions, with natural language only inside "
+        "the <think> block."
     )

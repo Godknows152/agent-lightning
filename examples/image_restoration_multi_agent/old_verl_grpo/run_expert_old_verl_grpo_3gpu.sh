@@ -40,6 +40,7 @@ esac
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
+export OLD_VERL_REPO_ROOT="${ROOT}"
 if [[ "${EXPERT}" == "low_light" ]]; then
   CONFIG_EXPERT="lowlight"
 else

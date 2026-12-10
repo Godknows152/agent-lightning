@@ -9,14 +9,12 @@ Usage:
 Training and smoke runs start in the background. Preflight runs in the current
 shell without creating datasets, starting Ray, or allocating a model on GPU.
 
-Default fog run from its completed SFT LoRA:
+Fresh full-parameter fog run:
   bash examples/image_restoration_multi_agent/old_verl_grpo/run_expert_old_verl_grpo_2gpu.sh fog
 
 Environment overrides:
   OLD_VERL_SMOKE=1
   OLD_VERL_MODEL_PATH=/path/to/base-model
-  OLD_VERL_ADAPTER_PATH=/path/to/sft-lora-adapter
-  OLD_VERL_SFT_ADAPTER_ROOT=/path/to/four-expert-adapter-root
   OLD_VERL_PREFLIGHT_ONLY=1
   OLD_VERL_TOOL_REGISTRY_PATH=/path/to/tools.yaml
   OLD_VERL_CONFIG_NAME=fog_config_2gpu  # defaults to <expert>_config_2gpu
@@ -26,8 +24,6 @@ Environment overrides:
   OLD_VERL_CLEAR_PENALIZED_SAMPLES=1  # clear the resolved output's penalized_samples before training
   OLD_VERL_CLEAR_TOOL_LOGS=1  # clear this expert's tool logs before training
   OLD_VERL_SHOW_KNOWN_WARNINGS=1  # show otherwise-suppressed third-party warning spam
-  OLD_VERL_RESUME_MODE=auto|disable|resume_path
-  OLD_VERL_RESUME_FROM_PATH=/path/to/global_step_N
   # The SwanLab experiment name is always read from trainer.experiment_name in the Hydra config.
   OLD_VERL_LOG_DIR=/path/to/log-dir  # optional main/tool log directory override
   OLD_VERL_OUTPUT_DIR=/path/to/output-dir  # optional checkpoint output override; YAML wins when unset
@@ -96,6 +92,7 @@ case "${EXPERT}" in
 esac
 
 ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
+export OLD_VERL_REPO_ROOT="${ROOT}"
 EXAMPLE_DIR="${ROOT}/examples/image_restoration_multi_agent"
 BACKEND_ROOT="${EXAMPLE_DIR}/verl_backend"
 OLD_VERL_DIR="${EXAMPLE_DIR}/old_verl_grpo"
@@ -109,17 +106,10 @@ LOCAL_PYDEPS="${OLD_VERL_LOCAL_PYDEPS:-${OLD_VERL_DIR}/.pydeps}"
 TOOL_REGISTRY_PATH="${OLD_VERL_TOOL_REGISTRY_PATH:-${EXAMPLE_DIR}/config/tools.yaml}"
 INTERMEDIATE_DIR="${OLD_VERL_INTERMEDIATE_DIR:-/home/LXJ/tmp/agent_lightning_old_verl_restoration}"
 DEFAULT_MODEL_PATH="/home/LXJ/Python_Projects/Models/Qwen3.5-9B"
-if [[ "${EXPERT}" == "unified" ]]; then
-  DEFAULT_SFT_ADAPTER_ROOT="${ROOT}/LlamaFactory/image_restoration_experts/outputs/qwen3_5_0813/format_cold_start"
-else
-  DEFAULT_SFT_ADAPTER_ROOT="${ROOT}/LlamaFactory/image_restoration_experts/outputs/qwen3_5_0731/format_cold_start"
-fi
 
 PYTHON_BIN="${PYTHON_BIN:-/home/LXJ/anaconda3/envs/verl/bin/python}"
 RAY_BIN="${RAY_BIN:-/home/LXJ/anaconda3/envs/verl/bin/ray}"
 MODEL_PATH_OVERRIDE="${OLD_VERL_MODEL_PATH:-${DEFAULT_MODEL_PATH}}"
-SFT_ADAPTER_ROOT="${OLD_VERL_SFT_ADAPTER_ROOT:-${DEFAULT_SFT_ADAPTER_ROOT}}"
-ADAPTER_PATH_OVERRIDE="${OLD_VERL_ADAPTER_PATH:-${SFT_ADAPTER_ROOT}/${EXPERT}}"
 
 mkdir -p "${LOG_DIR}"
 if [[ "${OLD_VERL_RUN_IN_FOREGROUND:-0}" != "1" && "${PREFLIGHT_ONLY}" != "1" ]]; then
@@ -158,8 +148,8 @@ EXPERIMENT_NAME_OVERRIDE=""
 OUTPUT_DIR_OVERRIDE="${OLD_VERL_OUTPUT_DIR:-}"
 SWANLAB_LOG_DIR_OVERRIDE="${OLD_VERL_SWANLAB_LOG_DIR:-}"
 SWANLAB_MODE_OVERRIDE=""
-RESUME_MODE_OVERRIDE="${OLD_VERL_RESUME_MODE:-}"
-RESUME_FROM_PATH_OVERRIDE="${OLD_VERL_RESUME_FROM_PATH:-}"
+RESUME_MODE_OVERRIDE="disable"
+RESUME_FROM_PATH_OVERRIDE=""
 OUTPUT_DIR_WAS_EXPLICIT=0
 RESUME_MODE_WAS_EXPLICIT=0
 RESUME_PATH_WAS_EXPLICIT=0
@@ -186,16 +176,9 @@ for override in "$@"; do
       OUTPUT_DIR_OVERRIDE="${override#trainer.default_local_dir=}"
       OUTPUT_DIR_WAS_EXPLICIT=1
       ;;
-    trainer.resume_mode=*)
-      RESUME_MODE_OVERRIDE="${override#trainer.resume_mode=}"
-      RESUME_MODE_WAS_EXPLICIT=1
-      ;;
-    trainer.resume_from_path=*)
-      RESUME_FROM_PATH_OVERRIDE="${override#trainer.resume_from_path=}"
-      RESUME_PATH_WAS_EXPLICIT=1
-      if [[ "${RESUME_FROM_PATH_OVERRIDE}" == "null" ]]; then
-        RESUME_FROM_PATH_OVERRIDE=""
-      fi
+    trainer.resume_mode=*|trainer.resume_from_path=*)
+      echo "Checkpoint resume is disabled for this fresh full-parameter run: ${override}" >&2
+      exit 2
       ;;
   esac
 done
@@ -245,7 +228,6 @@ IFS=$'\t' read -r \
   CONFIG_OUTPUT_DIR \
   CONFIG_SWANLAB_LOG_DIR \
   CONFIG_MODEL_PATH \
-  CONFIG_ADAPTER_PATH \
   < <(
     "${PYTHON_BIN}" - "${CONFIG_DIR}" "${CONFIG_NAME}" <<'PY'
 import sys
@@ -264,23 +246,11 @@ fields = (
     str(config.trainer.default_local_dir),
     str(config.trainer.ray_kwargs.ray_init.runtime_env.env_vars.SWANLAB_LOG_DIR),
     str(config.actor_rollout_ref.model.path),
-    str(config.actor_rollout_ref.model.lora_adapter_path),
 )
 print("\t".join(fields))
 PY
   )
 MODEL_PATH_OVERRIDE="${OLD_VERL_MODEL_PATH:-${CONFIG_MODEL_PATH}}"
-if [[ -n "${OLD_VERL_SFT_ADAPTER_ROOT:-}" && -z "${OLD_VERL_ADAPTER_PATH:-}" ]]; then
-  ADAPTER_PATH_OVERRIDE="${OLD_VERL_SFT_ADAPTER_ROOT}/${EXPERT}"
-else
-  ADAPTER_PATH_OVERRIDE="${OLD_VERL_ADAPTER_PATH:-${CONFIG_ADAPTER_PATH}}"
-fi
-if [[ "${RESUME_MODE_WAS_EXPLICIT}" != "1" ]]; then
-  RESUME_MODE_OVERRIDE="${CONFIG_RESUME_MODE}"
-fi
-if [[ "${RESUME_PATH_WAS_EXPLICIT}" != "1" && "${CONFIG_RESUME_FROM_PATH}" != "-" ]]; then
-  RESUME_FROM_PATH_OVERRIDE="${CONFIG_RESUME_FROM_PATH}"
-fi
 EXPERIMENT_NAME_OVERRIDE="${CONFIG_EXPERIMENT_NAME}"
 if [[ -z "${OUTPUT_DIR_OVERRIDE}" ]]; then
   OUTPUT_DIR_OVERRIDE="${CONFIG_OUTPUT_DIR}"
@@ -292,7 +262,7 @@ fi
 RUN_NAMING_ARGS=(
   --expert "${EXPERT}"
   --output-root "${OLD_VERL_DIR}/outputs/2gpu"
-  --resume-mode "${RESUME_MODE_OVERRIDE}"
+  --resume-mode disable
   --output-dir "${OUTPUT_DIR_OVERRIDE}"
 )
 if [[ -n "${RESUME_FROM_PATH_OVERRIDE}" ]]; then
@@ -319,22 +289,8 @@ if [[ ! -d "${MODEL_PATH_OVERRIDE}" ]]; then
   echo "Model path not found: ${MODEL_PATH_OVERRIDE}" >&2
   exit 1
 fi
-if [[ ! -d "${ADAPTER_PATH_OVERRIDE}" ]]; then
-  echo "SFT adapter path not found: ${ADAPTER_PATH_OVERRIDE}" >&2
-  exit 1
-fi
-if [[ ! -s "${ADAPTER_PATH_OVERRIDE}/adapter_config.json" ]]; then
-  echo "SFT adapter config is missing or empty: ${ADAPTER_PATH_OVERRIDE}/adapter_config.json" >&2
-  exit 1
-fi
-if [[ ! -s "${ADAPTER_PATH_OVERRIDE}/adapter_model.safetensors" ]]; then
-  echo "SFT adapter weights are missing or empty: ${ADAPTER_PATH_OVERRIDE}/adapter_model.safetensors" >&2
-  exit 1
-fi
-
 CONFIG_OVERRIDES+=(
   "actor_rollout_ref.model.path='${MODEL_PATH_OVERRIDE}'"
-  "actor_rollout_ref.model.lora_adapter_path='${ADAPTER_PATH_OVERRIDE}'"
   "trainer.experiment_name='${EXPERIMENT_NAME_OVERRIDE}'"
   "trainer.default_local_dir='${OUTPUT_DIR_OVERRIDE}'"
   "trainer.ray_kwargs.ray_init.runtime_env.env_vars.SWANLAB_LOG_DIR='${SWANLAB_LOG_DIR_OVERRIDE}'"
@@ -343,17 +299,10 @@ CONFIG_OVERRIDES+=(
 if [[ -n "${PROJECT_NAME_OVERRIDE}" ]]; then
   CONFIG_OVERRIDES+=("trainer.project_name='${PROJECT_NAME_OVERRIDE}'")
 fi
-if [[ -n "${RESUME_FROM_PATH_OVERRIDE}" ]]; then
-  CONFIG_OVERRIDES+=(
-    "trainer.resume_mode=resume_path"
-    "trainer.resume_from_path='${RESUME_FROM_PATH_OVERRIDE}'"
-  )
-else
-  CONFIG_OVERRIDES+=(
-    "trainer.resume_mode=${RESUME_MODE_OVERRIDE}"
-    "trainer.resume_from_path=null"
-  )
-fi
+CONFIG_OVERRIDES+=(
+  "trainer.resume_mode=disable"
+  "trainer.resume_from_path=null"
+)
 if [[ -n "${OLD_VERL_SWANLAB_MODE:-}" ]]; then
   SWANLAB_MODE_OVERRIDE="${OLD_VERL_SWANLAB_MODE}"
 elif [[ -n "${GRPO_SWANLAB_MODE:-}" ]]; then
@@ -373,9 +322,7 @@ else
 fi
 export PYTHONUNBUFFERED=1
 export HF_HUB_DISABLE_PROGRESS_BARS=1
-# Hide harmless import-time warnings from optional CUDA/NPU dependencies. The
-# high-volume LoRA warning is filtered locally around adapter loading because
-# its message starts with a dynamic parameter name. Keep all other warnings visible.
+# Hide harmless import-time warnings from optional CUDA/NPU dependencies. Keep all other warnings visible.
 if [[ "${OLD_VERL_SHOW_KNOWN_WARNINGS:-0}" != "1" ]]; then
   KNOWN_WARNING_FILTERS="ignore:The pynvml package is deprecated:FutureWarning,ignore:NPU not support router replay for now:UserWarning"
   export PYTHONWARNINGS="${KNOWN_WARNING_FILTERS}${PYTHONWARNINGS:+,${PYTHONWARNINGS}}"
@@ -397,70 +344,12 @@ export VERL_LOG_DIR="${LOG_DIR}"
 export LD_LIBRARY_PATH="/home/LXJ/anaconda3/envs/verl/lib/python3.12/site-packages/nvidia/cuda_runtime/lib:/home/LXJ/anaconda3/envs/verl/lib/python3.12/site-packages/torch/lib:/home/LXJ/anaconda3/envs/verl/lib/python3.12/site-packages/nvidia/cudnn/lib:${LD_LIBRARY_PATH:-}"
 export LD_PRELOAD="/home/LXJ/anaconda3/envs/verl/lib/python3.12/site-packages/nvidia/cuda_runtime/lib/libcudart.so.12${LD_PRELOAD:+:${LD_PRELOAD}}"
 
-"${PYTHON_BIN}" - "${MODEL_PATH_OVERRIDE}" "${ADAPTER_PATH_OVERRIDE}" "${EXPERT}" <<'PY'
-import json
-import sys
-from pathlib import Path
-
-model_path = Path(sys.argv[1]).expanduser().resolve()
-adapter_path = Path(sys.argv[2]).expanduser().resolve()
-expert = sys.argv[3]
-config_path = adapter_path / "adapter_config.json"
-
-with config_path.open(encoding="utf-8") as file:
-    config = json.load(file)
-
-expected_targets = {
-    "q_proj",
-    "k_proj",
-    "v_proj",
-    "o_proj",
-    "gate_proj",
-    "up_proj",
-    "down_proj",
-    "in_proj_qkv",
-    "in_proj_z",
-    "in_proj_b",
-    "in_proj_a",
-    "out_proj",
-}
-actual_targets = set(config.get("target_modules", []))
-adapter_base = Path(config.get("base_model_name_or_path", "")).expanduser().resolve()
-errors = []
-if config.get("peft_type") != "LORA":
-    errors.append(f"peft_type={config.get('peft_type')!r}, expected 'LORA'")
-if config.get("task_type") != "CAUSAL_LM":
-    errors.append(f"task_type={config.get('task_type')!r}, expected 'CAUSAL_LM'")
-if config.get("r") != 16:
-    errors.append(f"r={config.get('r')!r}, expected 16")
-if config.get("lora_alpha") != 32:
-    errors.append(f"lora_alpha={config.get('lora_alpha')!r}, expected 32")
-if actual_targets != expected_targets:
-    errors.append(
-        "target_modules differ: "
-        f"missing={sorted(expected_targets - actual_targets)}, "
-        f"unexpected={sorted(actual_targets - expected_targets)}"
-    )
-if adapter_base != model_path:
-    errors.append(f"base model mismatch: adapter={adapter_base}, configured={model_path}")
-if adapter_path.name != expert:
-    errors.append(f"adapter directory {adapter_path.name!r} does not match expert {expert!r}")
-
-if errors:
-    raise SystemExit("Invalid SFT adapter:\n- " + "\n- ".join(errors))
-
-print(
-    f"Validated {expert} SFT LoRA: {adapter_path} "
-    f"(r={config['r']}, alpha={config['lora_alpha']}, targets={len(actual_targets)})"
-)
-PY
-
 if [[ "${PREFLIGHT_ONLY}" == "1" ]]; then
   "${PYTHON_BIN}" - \
     "${CONFIG_DIR}" \
     "${CONFIG_NAME}" \
     "${MODEL_PATH_OVERRIDE}" \
-    "${ADAPTER_PATH_OVERRIDE}" \
+    "" \
     "${EXPERIMENT_NAME_OVERRIDE}" \
     "${OUTPUT_DIR_OVERRIDE}" \
     "${SWANLAB_LOG_DIR_OVERRIDE}" \
@@ -478,7 +367,6 @@ from hydra import compose, initialize_config_dir
 config_dir = str(Path(sys.argv[1]).resolve())
 config_name = sys.argv[2]
 expected_model = str(Path(sys.argv[3]).resolve())
-expected_adapter = str(Path(sys.argv[4]).resolve())
 expected_experiment_name = sys.argv[5]
 expected_output_dir = str(Path(sys.argv[6]).resolve())
 expected_swanlab_log_dir = str(Path(sys.argv[7]).resolve())
@@ -490,12 +378,9 @@ with initialize_config_dir(version_base=None, config_dir=config_dir):
     config = compose(config_name=config_name, overrides=overrides)
 
 actual_model = str(Path(config.actor_rollout_ref.model.path).resolve())
-actual_adapter = str(Path(config.actor_rollout_ref.model.lora_adapter_path).resolve())
 errors = []
 if actual_model != expected_model:
     errors.append(f"composed base model mismatch: {actual_model} != {expected_model}")
-if actual_adapter != expected_adapter:
-    errors.append(f"composed adapter mismatch: {actual_adapter} != {expected_adapter}")
 if config.trainer.experiment_name != expected_experiment_name:
     errors.append(
         f"composed experiment_name={config.trainer.experiment_name!r}, "
@@ -521,12 +406,6 @@ if actual_resume_path is not None:
     actual_resume_path = str(Path(actual_resume_path).resolve())
 if actual_resume_path != expected_resume_path:
     errors.append(f"composed resume path mismatch: {actual_resume_path!r} != {expected_resume_path!r}")
-if config.actor_rollout_ref.model.lora_rank != 16:
-    errors.append(f"composed lora_rank={config.actor_rollout_ref.model.lora_rank!r}, expected 16")
-if config.actor_rollout_ref.model.lora_alpha != 32:
-    errors.append(f"composed lora_alpha={config.actor_rollout_ref.model.lora_alpha!r}, expected 32")
-if config.actor_rollout_ref.ref.use_separate_lora_reference is not True:
-    errors.append("frozen KL reference is not configured to retain the initial SFT LoRA")
 if config.actor_rollout_ref.ref.fsdp_config.model_dtype != "bfloat16":
     errors.append(
         f"frozen reference model_dtype={config.actor_rollout_ref.ref.fsdp_config.model_dtype!r}, "
@@ -639,7 +518,6 @@ fi
 
 echo "Running old-verl ${RUN_KIND} GRPO for ${EXPERT} on CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES}"
 echo "Model:   ${MODEL_PATH_OVERRIDE}"
-echo "Adapter: ${ADAPTER_PATH_OVERRIDE}"
 echo "Data:    ${TRAIN_PARQUET} / ${VAL_PARQUET}"
 echo "Output:  ${OUTPUT_DIR_OVERRIDE}"
 echo "Logs:    ${LOG_DIR}"

@@ -61,7 +61,7 @@ from schemas import ExpertName  # noqa: E402
 from tool_registry import ToolRegistry  # noqa: E402
 from verl.trainer.ppo.restoration_action_entropy import (  # noqa: E402
     FIRST_TURN_RESTORATION_ACTIONS as DECISION_POINT_ACTIONS,
-    SFT_THINKING_ACTION_SURFACES,
+    CANONICAL_THINKING_ACTION_SURFACES,
     action_match_variants,
 )
 from verl.utils.chat_template import apply_chat_template  # noqa: E402
@@ -1078,7 +1078,7 @@ def main() -> None:
                 result["tokens"][:decision_point],
                 candidate_leading_text=candidate_leading_text,
                 actions=DECISION_POINT_ACTIONS,
-                action_surfaces=SFT_THINKING_ACTION_SURFACES,
+                action_surfaces=CANONICAL_THINKING_ACTION_SURFACES,
                 temperature=args.temperature,
                 selected_action=action_name,
             )

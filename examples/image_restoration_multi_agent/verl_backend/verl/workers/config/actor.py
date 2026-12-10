@@ -124,29 +124,7 @@ class ActorConfig(BaseConfig):
             If None, uses response_length. Set to a constant to ensure consistent normalization.
         entropy_coeff (float): Entropy coefficient for regularization.
         decision_point_entropy_coeff (float): Coefficient for normalized legal-action sequence entropy.
-        decision_point_first_token_entropy_coeff (float): Coefficient for normalized legal-action first-token
-            entropy averaged within each trajectory and then across valid trajectories; an enabled gate acts as a
-            per-trajectory weight in the latter average.
-        decision_point_first_token_entropy_gate (str): Quality gate applied to the first-token entropy term.
-            ``none`` preserves the original behavior; ``positive_advantage`` keeps the entropy contribution only
-            for trajectories whose outcome advantage is positive; ``nonpositive_advantage`` keeps it only for
-            trajectories whose mean outcome advantage is non-positive; ``quality_validity`` additionally requires
-            positive pure-image reward and a valid, non-repetitive restoration trajectory; ``reverse_quality_validity``
-            opens when mean advantage is non-positive or pure-image reward fails its threshold, while retaining the
-            validity, repetition, and non-empty-response checks.
-        decision_point_first_token_entropy_min_pure_image_reward (float): Strict lower bound for the pure-image
-            reward when ``quality_validity`` gating is enabled.
-        decision_point_first_token_entropy_max_repeated_actions (int): Maximum allowed repeated restoration-action
-            occurrences when ``quality_validity`` gating is enabled.
-        decision_point_first_token_entropy_schedule (str): Schedule for the first-token entropy coefficient.
-            ``constant`` preserves fixed-coefficient behavior; ``delayed_constant`` enables it after a
-            configured progress threshold; ``wsd_cosine`` provides a warmup-stable-decay schedule.
-        decision_point_first_token_entropy_coeff_end (Optional[float]): Final coefficient for ``wsd_cosine``.
-            If None, the schedule ends at its starting coefficient.
-        decision_point_first_token_entropy_start_ratio (float): Progress threshold used by ``delayed_constant``.
-        decision_point_first_token_entropy_ramp_ratio (float): Fraction of training used to ramp up the coefficient.
-        decision_point_first_token_entropy_stable_end_ratio (float): Progress at which the stable phase ends.
-        decision_point_first_token_entropy_decay_end_ratio (float): Progress at which cosine decay ends.
+        decision_point_branch_entropy_coeff (float): Coefficient for normalized sampled-path trie-branch entropy.
         decision_point_entropy_candidate_micro_batch_size (int): Number of teacher-forced action branches
             evaluated together during decision-point entropy computation.
         tau_pos (float): Positive tau for SAPO smoothing (>= 1.0 keeps rewards stable).
@@ -196,16 +174,7 @@ class ActorConfig(BaseConfig):
     loss_scale_factor: Optional[int] = None
     entropy_coeff: float = 0
     decision_point_entropy_coeff: float = 0.0
-    decision_point_first_token_entropy_coeff: float = 0.0
-    decision_point_first_token_entropy_gate: str = "none"
-    decision_point_first_token_entropy_min_pure_image_reward: float = 0.0
-    decision_point_first_token_entropy_max_repeated_actions: int = 1
-    decision_point_first_token_entropy_schedule: str = "constant"
-    decision_point_first_token_entropy_coeff_end: Optional[float] = None
-    decision_point_first_token_entropy_start_ratio: float = 0.0
-    decision_point_first_token_entropy_ramp_ratio: float = 0.05
-    decision_point_first_token_entropy_stable_end_ratio: float = 0.20
-    decision_point_first_token_entropy_decay_end_ratio: float = 0.85
+    decision_point_branch_entropy_coeff: float = 0.0
     decision_point_entropy_candidate_micro_batch_size: int = 2
     tau_pos: float = 1.0
     tau_neg: float = 1.05
@@ -263,56 +232,11 @@ class ActorConfig(BaseConfig):
             raise ValueError(f"Invalid loss_agg_mode: {self.loss_agg_mode}")
         if self.decision_point_entropy_coeff < 0:
             raise ValueError("decision_point_entropy_coeff must be non-negative")
-        if self.decision_point_first_token_entropy_coeff < 0:
-            raise ValueError("decision_point_first_token_entropy_coeff must be non-negative")
-        if self.decision_point_first_token_entropy_gate not in {
-            "none",
-            "positive_advantage",
-            "nonpositive_advantage",
-            "quality_validity",
-            "reverse_quality_validity",
-        }:
+        if self.decision_point_branch_entropy_coeff < 0:
+            raise ValueError("decision_point_branch_entropy_coeff must be non-negative")
+        if self.decision_point_entropy_coeff > 0 and self.decision_point_branch_entropy_coeff > 0:
             raise ValueError(
-                "decision_point_first_token_entropy_gate must be 'none', 'positive_advantage', "
-                "'nonpositive_advantage', 'quality_validity', or 'reverse_quality_validity'"
-            )
-        if not math.isfinite(self.decision_point_first_token_entropy_min_pure_image_reward):
-            raise ValueError("decision_point_first_token_entropy_min_pure_image_reward must be finite")
-        if self.decision_point_first_token_entropy_max_repeated_actions < 0:
-            raise ValueError("decision_point_first_token_entropy_max_repeated_actions must be non-negative")
-        if self.decision_point_first_token_entropy_schedule not in {"constant", "delayed_constant", "wsd_cosine"}:
-            raise ValueError(
-                "decision_point_first_token_entropy_schedule must be 'constant', 'delayed_constant', or 'wsd_cosine'"
-            )
-        if not math.isfinite(self.decision_point_first_token_entropy_start_ratio):
-            raise ValueError("decision_point_first_token_entropy_start_ratio must be finite")
-        if not 0.0 <= self.decision_point_first_token_entropy_start_ratio <= 1.0:
-            raise ValueError("decision_point_first_token_entropy_start_ratio must be between 0 and 1")
-        if self.decision_point_first_token_entropy_coeff_end is not None:
-            if self.decision_point_first_token_entropy_coeff_end < 0:
-                raise ValueError("decision_point_first_token_entropy_coeff_end must be non-negative")
-            if (
-                self.decision_point_first_token_entropy_schedule == "wsd_cosine"
-                and self.decision_point_first_token_entropy_coeff_end
-                > self.decision_point_first_token_entropy_coeff
-            ):
-                raise ValueError(
-                    "decision_point_first_token_entropy_coeff_end must not exceed the starting coefficient"
-                )
-        if not (
-            0.0
-            <= self.decision_point_first_token_entropy_ramp_ratio
-            <= self.decision_point_first_token_entropy_stable_end_ratio
-            <= self.decision_point_first_token_entropy_decay_end_ratio
-            <= 1.0
-        ):
-            raise ValueError(
-                "first-token entropy schedule ratios must satisfy "
-                "0 <= ramp <= stable_end <= decay_end <= 1"
-            )
-        if self.decision_point_entropy_coeff > 0 and self.decision_point_first_token_entropy_coeff > 0:
-            raise ValueError(
-                "complete-sequence and first-token decision entropy regularizers cannot be enabled together"
+                "complete-sequence and trie-branch decision entropy regularizers cannot be enabled together"
             )
         if self.decision_point_entropy_candidate_micro_batch_size < 1:
             raise ValueError("decision_point_entropy_candidate_micro_batch_size must be positive")

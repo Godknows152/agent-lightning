@@ -220,11 +220,27 @@ def _bootstrap_retinexformer_utils(retinexformer_root: Path) -> None:
 def _bootstrap_basicsr_utils(package_name: str, package_root: Path) -> None:
     """Initialize a bundled BasicSR utils package before create_lmdb imports it."""
     utils_name = f"{package_name}.utils"
-    if utils_name in sys.modules:
+    if package_name == "basicsr":
+        # NAFNet ships BasicSR as a namespace package, while RL4VLM adds a
+        # regular ``basicsr`` package that eagerly imports and caches its own
+        # ``basicsr.utils.img_util``. Reset that shared name before loading the
+        # bundled NAFNet modules so Python cannot reuse the incompatible file.
+        for module_name in list(sys.modules):
+            if module_name == package_name or module_name.startswith(f"{package_name}."):
+                sys.modules.pop(module_name, None)
+        package_module = ModuleType(package_name)
+        package_module.__path__ = [str(package_root)]
+        package_module.__package__ = package_name
+        package_spec = importlib.machinery.ModuleSpec(package_name, loader=None, is_package=True)
+        package_spec.submodule_search_locations = [str(package_root)]
+        package_module.__spec__ = package_spec
+        sys.modules[package_name] = package_module
+    elif utils_name in sys.modules:
         return
+    else:
+        importlib.import_module(package_name)
 
     utils_root = package_root / "utils"
-    importlib.import_module(package_name)
     utils_spec = importlib.util.spec_from_file_location(
         utils_name,
         utils_root / "__init__.py",

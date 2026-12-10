@@ -318,6 +318,13 @@ def get_toolkit(
     global _toolkit_instance
     if _toolkit_instance is None:
         try:
+            # Keep the Torch-2.10 attention backend local to restoration workers.
+            turbo_overlay = os.environ.get("TURBO_RAIN_XFORMERS_OVERLAY", "").strip()
+            if turbo_overlay:
+                if turbo_overlay not in sys.path:
+                    sys.path.insert(0, turbo_overlay)
+                os.environ.setdefault("MSLK_PYTHON_ONLY", "1")
+
             from restoration_tools.agent_tools import RestorationToolkit
 
             _toolkit_instance = RestorationToolkit(

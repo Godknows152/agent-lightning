@@ -185,45 +185,6 @@ class TestActorConfig(unittest.TestCase):
         with self.assertRaises((ValueError, AssertionError)) as cm:
             ActorConfig(
                 strategy="fsdp",
-                decision_point_first_token_entropy_gate="unsupported",
-                use_dynamic_bsz=True,
-                optim=optim,
-                rollout_n=1,
-            )
-        self.assertIn("decision_point_first_token_entropy_gate", str(cm.exception))
-
-        quality_config = ActorConfig(
-            strategy="fsdp",
-            decision_point_first_token_entropy_gate="quality_validity",
-            decision_point_first_token_entropy_min_pure_image_reward=0.0,
-            decision_point_first_token_entropy_max_repeated_actions=1,
-            use_dynamic_bsz=True,
-            optim=optim,
-            rollout_n=1,
-        )
-        self.assertEqual(quality_config.decision_point_first_token_entropy_gate, "quality_validity")
-
-        nonpositive_config = ActorConfig(
-            strategy="fsdp",
-            decision_point_first_token_entropy_gate="nonpositive_advantage",
-            use_dynamic_bsz=True,
-            optim=optim,
-            rollout_n=1,
-        )
-        self.assertEqual(nonpositive_config.decision_point_first_token_entropy_gate, "nonpositive_advantage")
-
-        reverse_quality_config = ActorConfig(
-            strategy="fsdp",
-            decision_point_first_token_entropy_gate="reverse_quality_validity",
-            use_dynamic_bsz=True,
-            optim=optim,
-            rollout_n=1,
-        )
-        self.assertEqual(reverse_quality_config.decision_point_first_token_entropy_gate, "reverse_quality_validity")
-
-        with self.assertRaises((ValueError, AssertionError)) as cm:
-            ActorConfig(
-                strategy="fsdp",
                 use_dynamic_bsz=False,
                 ppo_micro_batch_size=4,
                 ppo_micro_batch_size_per_gpu=2,

@@ -1,10 +1,10 @@
 # Old-verl GRPO config for fog expert on 2 trainer GPUs (v4.1.4).
-# Continue the four-GPU delayed-entropy run from global_step_140 on two GPUs.
+# Fresh full-parameter run with a constant branch entropy coefficient.
 
 hydra:
   searchpath:
-    - file:///home/LXJ/Python_Projects/Agent_Lightning/examples/image_restoration_multi_agent/old_verl_grpo/config
-    - file:///home/LXJ/Python_Projects/Agent_Lightning/examples/image_restoration_multi_agent/verl_backend/verl/trainer/config
+    - file://${oc.env:OLD_VERL_REPO_ROOT}/examples/image_restoration_multi_agent/old_verl_grpo/config
+    - file://${oc.env:OLD_VERL_REPO_ROOT}/examples/image_restoration_multi_agent/verl_backend/verl/trainer/config
 
 defaults:
   - restoration_common_config_2gpu
@@ -18,15 +18,19 @@ data:
 
 actor_rollout_ref:
   model:
-    path: /home/LXJ/Python_Projects/Models/Qwen3.5-9B
-    # Actor 加载 step 140 导出的完整 LoRA；KL 参考保持原始 0731 SFT，不随迁移改变。
-    lora_adapter_path: /home/LXJ/Python_Projects/Agent_Lightning/examples/image_restoration_multi_agent/old_verl_grpo/outputs/fog/LoRA/v4.1.4/entropy_0.4_4gpu_step140/fog
-    reference_lora_adapter_path: /home/LXJ/Python_Projects/Agent_Lightning/LlamaFactory/image_restoration_experts/outputs/qwen3_5_0731/format_cold_start/fog
+    path: /home/LXJ/Python_Projects/Models/Qwen3.5-2B
+    # Start full-parameter actor and reference from the base model.
+    lora_adapter_path: null
+    lora_rank: 0
+    lora_alpha: 0
+    target_modules: []
+    reference_lora_adapter_path: null
   rollout:
     multi_turn:
       tool_config_path: examples/image_restoration_multi_agent/old_verl_grpo/config/tool_config/v2/restoration_tool_config_2gpu.yaml
   actor:
-    # 权重由 LoRA 初始化；只恢复已转换成两卡分片的 Adam、LR scheduler 和 RNG。
+    freeze_vision_tower: false
+    # Checkpoint resume is disabled for this fresh full-parameter run.
     checkpoint:
       load_contents: [optimizer, extra]
       save_contents: [model, optimizer, extra]
@@ -42,16 +46,10 @@ actor_rollout_ref:
     ppo_micro_batch_size_per_gpu: 1
     entropy_coeff: 0.0012
     kl_loss_coef: 0.06
-    # v4.1.4: Average normalized first-token entropy within each trajectory.
+    # v4.1.4: Average normalized trie-branch entropy within each trajectory.
     decision_point_entropy_coeff: 0.0
-    decision_point_first_token_entropy_coeff: 0.008
-    decision_point_first_token_entropy_gate: quality_validity
-    decision_point_first_token_entropy_min_pure_image_reward: 0.0
-    decision_point_first_token_entropy_max_repeated_actions: 1
-    # 保留四卡的绝对步数调度；140/248 已越过 40%，下一步继续使用 0.008。
-    decision_point_first_token_entropy_schedule: delayed_constant
-    decision_point_first_token_entropy_coeff_end: null
-    decision_point_first_token_entropy_start_ratio: 0.4
+    decision_point_branch_entropy_coeff: 0.008
+    # Apply the configured branch entropy coefficient throughout training.
 
 algorithm:
   kl_ctrl:
@@ -59,19 +57,17 @@ algorithm:
 
 trainer:
   project_name: FogRL
-  experiment_name: "fog_v4.1.4_0.4熵正则"
-  # 显式接续原四卡 SwanLab 实验；输出目录不同也不能新建实验。
-  swanlab_resume_run_id: g7vpp7ps
-  resume_mode: resume_path
-  resume_from_path: /home/LXJ/Python_Projects/Agent_Lightning/examples/image_restoration_multi_agent/old_verl_grpo/outputs/fog/LoRA/v4.1.4/entropy_0.4_4gpu_step140/resume_2gpu/global_step_140
-  # 保留四卡源 checkpoint；恢复 data.pt 中第 3 个 epoch 已消费 16 个 batch 的位置。
-  default_local_dir: examples/image_restoration_multi_agent/old_verl_grpo/outputs/fog/v4.1.4/2gpu/0.4熵正则_from4gpu_step140
-  # 从绝对 step 141 训练到 248，共剩余 108 步。
+  experiment_name: "fog_v4.1.4_qwen3.5-2b_fullparam_branch_entropy_2gpu"
+  resume_mode: disable
+  resume_from_path: null
+  # Fresh output for full-parameter training.
+  default_local_dir: examples/image_restoration_multi_agent/old_verl_grpo/outputs/fog/v4.1.4/2gpu/qwen3.5-2b_fullparam_branch_entropy
+  # Fresh full-parameter training budget: 248 optimizer steps.
   total_epochs: 4
   total_training_steps: 248
   ray_kwargs:
     ray_init:
       runtime_env:
         env_vars:
-          SWANLAB_LOG_DIR: "/home/LXJ/Python_Projects/Agent_Lightning/examples/image_restoration_multi_agent/old_verl_grpo/outputs/fog/v4.1.4/2gpu/0.4熵正则_from4gpu_step140/swanlab"
-          VERL_LOG_DIR: "/home/LXJ/Python_Projects/Agent_Lightning/examples/image_restoration_multi_agent/old_verl_grpo/log/fog/v4.1.4/2gpu/0.4熵正则_from4gpu_step140"
+          SWANLAB_LOG_DIR: "${oc.env:OLD_VERL_REPO_ROOT}/examples/image_restoration_multi_agent/old_verl_grpo/outputs/fog/v4.1.4/2gpu/qwen3.5-2b_fullparam_branch_entropy/swanlab"
+          VERL_LOG_DIR: "${oc.env:OLD_VERL_REPO_ROOT}/examples/image_restoration_multi_agent/old_verl_grpo/log/fog/v4.1.4/2gpu/qwen3.5-2b_fullparam_branch_entropy"

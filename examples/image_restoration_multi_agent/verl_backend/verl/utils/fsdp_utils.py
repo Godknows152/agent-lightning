@@ -210,12 +210,15 @@ def load_fsdp2_model_to_gpu(model):
 def offload_fsdp_optimizer(optimizer):
     if not optimizer.state:
         return
+    # Keep optimizer-state offload synchronous when the conservative mode is requested;
+    # otherwise large non-blocking D2H copies can fail with cudaErrorInvalidValue.
+    non_blocking = os.environ.get("VERL_FSDP_SYNC_CPU_OFFLOAD", "0") != "1"
     for param_group in optimizer.param_groups:
         for param in param_group["params"]:
             state = optimizer.state[param]
             for key, value in state.items():
                 if isinstance(value, torch.Tensor):
-                    state[key] = value.to("cpu", non_blocking=True)
+                    state[key] = value.to("cpu", non_blocking=non_blocking)
 
 
 @torch.no_grad()

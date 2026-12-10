@@ -43,13 +43,13 @@ def test_model_action_alias_is_translated_before_runtime_validation_on_cpu() -> 
     tool = _build_tool(tool_registry_path=str(tools_config))
 
     _, alias_reward, alias_metrics = asyncio.run(
-        tool.execute("missing-instance", {"action": "B_scunet"})
+        tool.execute("missing-instance", {"action": "scunet"})
     )
     _, canonical_reward, canonical_metrics = asyncio.run(
         tool.execute("missing-instance", {"action": "scunet"})
     )
 
-    assert tool.model_to_runtime_actions["B_scunet"] == "scunet"
+    assert tool.model_to_runtime_actions["scunet"] == "scunet"
     assert alias_reward == pytest.approx(-5.0)
     assert alias_metrics["error"] == "instance_not_found"
     assert canonical_reward == pytest.approx(-10.0)
@@ -428,7 +428,7 @@ def test_feedback_calls_out_repeated_low_gain_pattern_on_cpu():
         repeat_tool_type_key="dehaze",
     )
 
-    assert "Trajectory uses of 'I_ridcp': 4" in feedback
+    assert "Trajectory uses of 'ridcp': 4" in feedback
     assert "same tool without clear gains" in feedback
     assert "Recent gains are small" in feedback
 
@@ -557,8 +557,8 @@ def test_tool_result_cache_single_flight_executes_identical_action_once_on_cpu(t
         tool_a._run_action_and_score = fake_action
         tool_b._run_action_and_score = fake_action
         results = await asyncio.gather(
-            tool_a.execute("a", {"action": "B_scunet"}),
-            tool_b.execute("b", {"action": "B_scunet"}),
+            tool_a.execute("a", {"action": "scunet"}),
+            tool_b.execute("b", {"action": "scunet"}),
         )
         return [result[2]["tool_result_cache_hit"] for result in results]
 

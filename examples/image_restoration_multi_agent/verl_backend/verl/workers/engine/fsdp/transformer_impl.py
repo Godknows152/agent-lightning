@@ -33,7 +33,7 @@ from torch.distributed.tensor import DTensor
 import verl.utils.torch_functional as verl_F
 from verl.models.transformers.monkey_patch import apply_monkey_patch
 from verl.trainer.config import CheckpointConfig
-from verl.trainer.ppo.restoration_action_entropy import action_sequence_entropies, first_token_action_entropies
+from verl.trainer.ppo.restoration_action_entropy import action_sequence_entropies
 from verl.utils import tensordict_utils as tu
 from verl.utils.activation_offload import enable_activation_offloading
 from verl.utils.checkpoint.fsdp_checkpoint_manager import FSDPCheckpointManager
@@ -739,25 +739,15 @@ class FSDPEngine(BaseEngine):
                 batch_num_decision_points, op=torch.distributed.ReduceOp.SUM, group=self.get_data_parallel_group()
             )
             tu.assign_non_tensor(data, batch_num_decision_points=int(batch_num_decision_points.item()))
-        if "decision_first_token_found" in data:
-            decision_first_token_found = data["decision_first_token_found"]
-            batch_num_first_token_decision_points = decision_first_token_found.sum().to(get_device_id())
-            batch_num_decision_trajectories = decision_first_token_found.any(dim=-1).sum().to(get_device_id())
+        if "decision_branch_found" in data:
+            branch_found = data["decision_branch_found"]
+            batch_num_branch_trajectories = branch_found.any(dim=(1, 2)).sum().to(get_device_id())
             torch.distributed.all_reduce(
-                batch_num_first_token_decision_points,
+                batch_num_branch_trajectories,
                 op=torch.distributed.ReduceOp.SUM,
                 group=self.get_data_parallel_group(),
             )
-            torch.distributed.all_reduce(
-                batch_num_decision_trajectories,
-                op=torch.distributed.ReduceOp.SUM,
-                group=self.get_data_parallel_group(),
-            )
-            tu.assign_non_tensor(
-                data,
-                batch_num_first_token_decision_points=int(batch_num_first_token_decision_points.item()),
-                batch_num_decision_trajectories=int(batch_num_decision_trajectories.item()),
-            )
+            tu.assign_non_tensor(data, batch_num_branch_trajectories=int(batch_num_branch_trajectories.item()))
         tu.assign_non_tensor(data, dp_size=self.get_data_parallel_size())
 
         micro_batches, indices = prepare_micro_batches(
@@ -1177,7 +1167,7 @@ class FSDPEngineWithLMHead(FSDPEngine):
         pad_mode = tu.get_non_tensor_data(data=micro_batch, key="pad_mode", default=DatasetPadMode.NO_PADDING)
         use_fused_kernels = tu.get_non_tensor_data(data=micro_batch, key="use_fused_kernels", default=False)
         calculate_entropy = tu.get_non_tensor_data(data=micro_batch, key="calculate_entropy", default=False)
-        calculate_decision_first_token_entropy = "decision_first_token_ids" in micro_batch
+        calculate_decision_branch_entropy = "decision_branch_candidate_token_ids" in micro_batch
         distillation_use_topk = tu.get_non_tensor_data(data=micro_batch, key="distillation_use_topk", default=False)
 
         model_output = {}
@@ -1198,7 +1188,7 @@ class FSDPEngineWithLMHead(FSDPEngine):
 
                 # if use_sp: ((total_nnz / sp) + pad) ; if not use_sp: (batch, seqlen)
                 inplace_backward = True
-                if calculate_entropy or calculate_decision_first_token_entropy:
+                if calculate_entropy or calculate_decision_branch_entropy:
                     inplace_backward = False
                 log_probs = logprobs_from_logits(
                     logits=logits_rmpad,
@@ -1283,7 +1273,7 @@ class FSDPEngineWithLMHead(FSDPEngine):
                     log_probs = logprobs_from_logits(
                         logits=logits_rmpad,
                         labels=input_ids_rmpad_rolled,
-                        inplace_backward=not (calculate_entropy or calculate_decision_first_token_entropy),
+                        inplace_backward=not (calculate_entropy or calculate_decision_branch_entropy),
                     )
                     # (bsz, j1), for each sample, length of each sample: [real_prompt_length + real_response_length]
                     log_probs = torch.nested.nested_tensor_from_jagged(log_probs, cu_seqlens)
@@ -1300,75 +1290,62 @@ class FSDPEngineWithLMHead(FSDPEngine):
 
         return model_output
 
-    def _compute_decision_first_token_entropies(
+    def _compute_decision_branch_entropies(
         self,
         micro_batch: TensorDict,
         model_logits: torch.Tensor,
         standard_log_probs: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Gather legal first-token logits from the standard actor forward."""
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Compute differentiable legal-token entropy at sampled trie branches."""
 
         if self.use_ulysses_sp:
-            raise NotImplementedError("decision first-token entropy does not support Ulysses sequence parallelism")
+            raise NotImplementedError("decision branch entropy does not support Ulysses sequence parallelism")
         if tu.get_non_tensor_data(data=micro_batch, key="use_fused_kernels", default=False):
-            raise NotImplementedError("decision first-token entropy does not support fused model outputs")
-
-        response_indices = micro_batch["decision_first_token_response_index"]
-        first_token_ids = micro_batch["decision_first_token_ids"].long()
-        legal_action_mask = micro_batch["decision_first_token_legal_mask"].bool()
-        found = micro_batch["decision_first_token_found"].bool()
-        batch_size, max_points = found.shape
-
-        global_trajectory_count = tu.get_non_tensor_data(
-            data=micro_batch,
-            key="batch_num_decision_trajectories",
-            default=None,
-        )
-        if global_trajectory_count is None:
-            raise ValueError("batch_num_decision_trajectories is required for decision first-token entropy")
-
+            raise NotImplementedError("decision branch entropy does not support fused model outputs")
+        response_indices = micro_batch["decision_branch_response_index"]
+        candidate_ids = micro_batch["decision_branch_candidate_token_ids"].long()
+        candidate_mask = micro_batch["decision_branch_candidate_mask"].bool()
+        found = micro_batch["decision_branch_found"].bool()
+        batch_size, max_turns, max_nodes = found.shape
         zero = standard_log_probs.values().sum() * 0.0
-        empty_output = zero.repeat(batch_size * max_points).reshape(batch_size, max_points)
-        if global_trajectory_count == 0 or not found.any():
-            return empty_output, empty_output.clone(), empty_output.clone(), empty_output.clone()
+        output_shape = (batch_size, max_turns, max_nodes)
+        empty = zero.expand(output_shape)
+        if not found.any():
+            return empty, empty.clone(), empty.clone()
 
-        sample_indices, point_indices = found.nonzero(as_tuple=True)
-        selected_response_indices = response_indices[sample_indices, point_indices]
+        sample_indices, turn_indices, node_indices = found.nonzero(as_tuple=True)
+        selected_response_indices = response_indices[sample_indices, turn_indices, node_indices]
         input_offsets = micro_batch["input_ids"].offsets()
         sequence_lengths = input_offsets.diff()
         prompt_width = micro_batch["prompts"].shape[1]
         response_lengths = micro_batch["attention_mask"][:, prompt_width:].sum(dim=-1).long()
-        within_sequence_prediction_indices = (
+        prediction_indices = (
             sequence_lengths[sample_indices] - response_lengths[sample_indices] - 1 + selected_response_indices
         )
         use_remove_padding = tu.get_non_tensor_data(data=micro_batch, key="use_remove_padding", default=True)
         if use_remove_padding:
             logits_rmpad = model_logits.squeeze(0)
-            prediction_indices = input_offsets[sample_indices] + within_sequence_prediction_indices
-            decision_logits = logits_rmpad[prediction_indices]
+            prediction_indices = input_offsets[sample_indices] + prediction_indices
+            branch_logits = logits_rmpad[prediction_indices]
         else:
-            decision_logits = model_logits[sample_indices, within_sequence_prediction_indices]
+            branch_logits = model_logits[sample_indices, prediction_indices]
 
-        selected_token_ids = first_token_ids[sample_indices, point_indices]
-        selected_legal_mask = legal_action_mask[sample_indices, point_indices]
-        legal_logits = decision_logits.gather(dim=-1, index=selected_token_ids)
-        raw_entropy, normalized_entropy = first_token_action_entropies(legal_logits, selected_legal_mask)
-        effective_action_count = raw_entropy.exp()
-
-        masked_legal_logits = legal_logits.float().masked_fill(~selected_legal_mask, -torch.inf)
-        legal_first_token_mass = (
-            torch.logsumexp(masked_legal_logits, dim=-1) - torch.logsumexp(decision_logits.float(), dim=-1)
-        ).exp()
+        selected_candidate_ids = candidate_ids[sample_indices, turn_indices, node_indices]
+        selected_candidate_mask = candidate_mask[sample_indices, turn_indices, node_indices]
+        candidate_logits = branch_logits.gather(dim=-1, index=selected_candidate_ids)
+        candidate_logits = candidate_logits.float().masked_fill(~selected_candidate_mask, -torch.inf)
+        log_normalizer = torch.logsumexp(candidate_logits, dim=-1, keepdim=True)
+        probabilities = torch.exp(candidate_logits - log_normalizer).masked_fill(~selected_candidate_mask, 0.0)
+        log_probabilities = torch.where(selected_candidate_mask, candidate_logits - log_normalizer, 0.0)
+        raw_entropy = -(probabilities * log_probabilities).sum(dim=-1)
+        candidate_counts = selected_candidate_mask.sum(dim=-1).clamp(min=2)
+        normalized_entropy = raw_entropy / candidate_counts.float().log()
+        legal_mass = (log_normalizer.squeeze(-1) - torch.logsumexp(branch_logits.float(), dim=-1)).exp()
 
         def scatter(values: torch.Tensor) -> torch.Tensor:
-            return empty_output.clone().index_put((sample_indices, point_indices), values)
+            return empty.clone().index_put((sample_indices, turn_indices, node_indices), values)
 
-        return (
-            scatter(raw_entropy),
-            scatter(normalized_entropy),
-            scatter(effective_action_count),
-            scatter(legal_first_token_mass),
-        )
+        return scatter(raw_entropy), scatter(normalized_entropy), scatter(legal_mass)
 
     def _compute_decision_action_entropies(
         self,
@@ -1506,7 +1483,6 @@ class FSDPEngineWithLMHead(FSDPEngine):
             key in micro_batch
             for key in (
                 "decision_action_token_ids",
-                "decision_first_token_ids",
                 "decision_point_mask",
             )
         ):
@@ -1676,21 +1652,13 @@ class FSDPEngineWithLMHead(FSDPEngine):
                 )
                 model_output["decision_action_sequence_entropy"] = raw_action_entropy
                 model_output["decision_action_normalized_entropy"] = normalized_action_entropy
-            if "decision_first_token_ids" in micro_batch:
-                (
-                    raw_first_token_entropy,
-                    normalized_first_token_entropy,
-                    effective_action_count,
-                    legal_first_token_mass,
-                ) = self._compute_decision_first_token_entropies(
-                    micro_batch,
-                    raw_output.logits,
-                    model_output["log_probs"],
+            if "decision_branch_candidate_token_ids" in micro_batch:
+                branch_entropy, normalized_branch_entropy, branch_legal_mass = self._compute_decision_branch_entropies(
+                    micro_batch, raw_output.logits, model_output["log_probs"]
                 )
-                model_output["decision_first_token_action_entropy"] = raw_first_token_entropy
-                model_output["decision_first_token_action_entropy_normalized"] = normalized_first_token_entropy
-                model_output["decision_first_token_effective_action_count"] = effective_action_count
-                model_output["decision_first_token_legal_mass"] = legal_first_token_mass
+                model_output["decision_branch_entropy"] = branch_entropy
+                model_output["decision_branch_entropy_normalized"] = normalized_branch_entropy
+                model_output["decision_branch_legal_mass"] = branch_legal_mass
 
             if loss_function is not None:
                 loss, metrics = loss_function(

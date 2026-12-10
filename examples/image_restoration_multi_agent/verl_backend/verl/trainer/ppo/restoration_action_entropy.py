@@ -22,9 +22,8 @@ from collections.abc import Mapping, Sequence
 
 import torch
 
-# The current decision-point detector selects the first tool name in the first
-# thinking block. ``stop`` is forbidden on that turn, so this is a 16-way space.
-FIRST_TURN_RESTORATION_ACTIONS: tuple[str, ...] = (
+# Legal action choices as they appear in the canonical tool schema.
+RESTORATION_ACTIONS: tuple[str, ...] = (
     "real_esrgan",
     "scunet",
     "retinexformer_fivek",
@@ -43,43 +42,26 @@ FIRST_TURN_RESTORATION_ACTIONS: tuple[str, ...] = (
     "mb_taylorformer_dehaze",
 )
 
-ALL_TURN_RESTORATION_ACTIONS: tuple[str, ...] = (*FIRST_TURN_RESTORATION_ACTIONS, "stop")
+# The image-restoration schema supplied to the agent loop includes stop at every
+# turn. The stop action is part of every turn schema.
+FIRST_TURN_RESTORATION_ACTIONS: tuple[str, ...] = RESTORATION_ACTIONS
+ALL_TURN_RESTORATION_ACTIONS: tuple[str, ...] = (*RESTORATION_ACTIONS, "stop")
 
-# Exact model-facing action names used by the 0731 SFT thinking targets. Sequence
-# probabilities are assigned to these complete strings, not just their first
-# token and not the canonical tool-schema values.
-SFT_THINKING_ACTION_SURFACES: Mapping[str, str] = {
-    "real_esrgan": "A_real_esrgan",
-    "scunet": "B_scunet",
-    "retinexformer_fivek": "C_retinexformer_fivek",
-    "hvicidnet": "D_hvicidnet",
-    "lightdiff": "E_lightdiff",
-    "turbo_rain": "F_turbo_rain",
-    "s2former": "G_s2former",
-    "idt": "H_idt",
-    "ridcp": "I_ridcp",
-    "kanet": "J_kanet",
-    "turbo_snow": "K_turbo_snow",
-    "snowmaster": "L_snowmaster",
-    "nafnet_denoise": "M_nafnet_denoise",
-    "focalnet_dehaze": "N_focalnet_dehaze",
-    "focalnet_desnow": "O_focalnet_desnow",
-    "mb_taylorformer_dehaze": "P_mb_taylorformer_dehaze",
-}
+# Rollouts and tool calls use the exact canonical action names.
+CANONICAL_ACTION_SURFACES: Mapping[str, str] = {action: action for action in RESTORATION_ACTIONS}
+CANONICAL_THINKING_ACTION_SURFACES: Mapping[str, str] = CANONICAL_ACTION_SURFACES
+ALL_TURN_ACTION_SURFACES: Mapping[str, str] = {**CANONICAL_ACTION_SURFACES, "stop": "stop"}
 
-ALL_TURN_ACTION_SURFACES: Mapping[str, str] = {
-    **SFT_THINKING_ACTION_SURFACES,
-    "stop": "stop",
-}
-
-if set(SFT_THINKING_ACTION_SURFACES) != set(FIRST_TURN_RESTORATION_ACTIONS):
-    raise RuntimeError("SFT thinking surfaces must cover every first-turn restoration action exactly once")
+if set(CANONICAL_ACTION_SURFACES) != set(RESTORATION_ACTIONS):
+    raise RuntimeError("canonical action surfaces must cover every restoration action exactly once")
 
 
 def action_match_variants(action: str) -> tuple[str, ...]:
-    """Return stable thinking-text aliases for one canonical action."""
+    """Return the single canonical model-facing spelling for an action."""
 
-    return (SFT_THINKING_ACTION_SURFACES[action],)
+    if action == "stop":
+        return ("stop",)
+    return (CANONICAL_ACTION_SURFACES[action],)
 
 
 def find_first_restoration_action(text: str) -> tuple[int, str] | None:
@@ -103,7 +85,13 @@ def find_called_restoration_action(
 ) -> str | None:
     """Return the exact model-facing action copied into the XML tool call."""
 
-    surface_to_action = {action_surfaces[action].casefold(): action for action in legal_actions}
+    surface_to_action = {
+        surface.casefold(): action
+        for action in legal_actions
+        for surface in {*action_match_variants(action), action_surfaces.get(action, action)}
+    }
+    if "stop" in legal_actions:
+        surface_to_action["stop"] = "stop"
     matches = re.findall(
         r"<parameter\s*=\s*action\s*>\s*([^<]+?)\s*</parameter\s*>",
         text,
@@ -136,15 +124,149 @@ def find_restoration_decision_in_assistant_turn(
     if action is None:
         return None
 
-    surface = action_surfaces[action]
-    match = re.search(
-        rf"(?<![A-Za-z0-9_]){re.escape(surface)}(?![A-Za-z0-9_])",
-        text[:think_end],
+    matches = [
+        match
+        for surface in action_match_variants(action)
+        for match in re.finditer(
+            rf"(?<![A-Za-z0-9_]){re.escape(surface)}(?![A-Za-z0-9_])",
+            text[:think_end],
+            flags=re.IGNORECASE,
+        )
+    ]
+    if not matches:
+        return None
+    match = min(matches, key=lambda item: item.start())
+    return match.start(), action
+
+
+def locate_restoration_action_branches(
+    tokenizer,
+    *,
+    context_ids: Sequence[int],
+    assistant_turn_ids: Sequence[int],
+    legal_actions: Sequence[str] = ALL_TURN_RESTORATION_ACTIONS,
+) -> dict[str, object]:
+    """Locate trie branches at the first in-think occurrence of the final action.
+
+    The final action is parsed from this assistant turn's XML tool call. Its first
+    whole-word occurrence before the turn's ``</think>`` is the action-selection
+    point used to replace the action with each legal candidate. Returned positions
+    index target tokens relative to the assistant span; rollout IDs are unchanged.
+    """
+
+    actions = sorted(set(legal_actions))
+    result: dict[str, object] = {"status": "no_action", "nodes": [], "candidate_count": len(actions)}
+    if len(actions) < 2:
+        return {**result, "status": "insufficient_actions"}
+    if not getattr(tokenizer, "is_fast", False):
+        return {**result, "status": "slow_tokenizer"}
+
+    context_token_ids = [int(token_id) for token_id in context_ids]
+    turn_token_ids = [int(token_id) for token_id in assistant_turn_ids]
+    actual_ids = context_token_ids + turn_token_ids
+    if not context_token_ids or not turn_token_ids:
+        return {**result, "status": "empty_context_or_turn"}
+
+    def decode(token_ids: Sequence[int]) -> str:
+        return tokenizer.decode(
+            list(token_ids),
+            skip_special_tokens=False,
+            clean_up_tokenization_spaces=False,
+        )
+
+    text = decode(actual_ids)
+    encoded = tokenizer(text, add_special_tokens=False, return_offsets_mapping=True)
+    actual_encoded_ids = [int(token_id) for token_id in encoded["input_ids"]]
+    offsets = encoded["offset_mapping"]
+    if len(actual_encoded_ids) != len(actual_ids):
+        return {**result, "status": "token_mismatch"}
+    response_start = offsets[len(context_token_ids)][0] if len(context_token_ids) < len(offsets) else len(text)
+    think_end = text.find("</think>", response_start)
+    if think_end < 0:
+        return {**result, "status": "no_thinking"}
+
+    turn_text = text[response_start:]
+    called_values = re.findall(
+        r"<parameter\s*=\s*action\s*>\s*([^<]+?)\s*</parameter\s*>",
+        turn_text,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    if len(called_values) != 1:
+        return {**result, "status": "missing_or_ambiguous_tool_action", "tool_action_count": len(called_values)}
+    surface_to_action = {action.casefold(): action for action in actions}
+    called_action = surface_to_action.get(called_values[0].strip().casefold())
+    if called_action is None:
+        return {**result, "status": "noncanonical_action"}
+    result["action"] = called_action
+
+    thinking_text = text[response_start:think_end]
+    action_pattern = re.compile(
+        rf"(?<![A-Za-z0-9_]){re.escape(called_action)}(?![A-Za-z0-9_])",
         flags=re.IGNORECASE,
     )
+    match = action_pattern.search(thinking_text)
     if match is None:
-        return None
-    return match.start(), action
+        return {**result, "status": "action_not_found_in_thinking"}
+    observed_surface = match.group(0)
+    begin = response_start + match.start()
+    end = response_start + match.end()
+    pivot = next((index for index, (left, right) in enumerate(offsets) if left <= begin < right), None)
+    if pivot is None or pivot < len(context_token_ids):
+        return {**result, "status": "token_mismatch"}
+    if actual_encoded_ids[:pivot] != actual_ids[:pivot]:
+        return {**result, "status": "unstable_prefix"}
+
+    paths: dict[str, list[int]] = {}
+    for candidate in actions:
+        candidate_end = begin + len(candidate)
+        candidate_text = text[:begin] + candidate + text[end:]
+        candidate_encoding = tokenizer(
+            candidate_text,
+            add_special_tokens=False,
+            return_offsets_mapping=True,
+        )
+        candidate_ids = [int(token_id) for token_id in candidate_encoding["input_ids"]]
+        candidate_offsets = candidate_encoding["offset_mapping"]
+        if candidate_ids[:pivot] != actual_ids[:pivot]:
+            return {**result, "status": "unstable_prefix", "candidate": candidate}
+        boundary = next((index for index, (_, right) in enumerate(candidate_offsets) if right > candidate_end), None)
+        if boundary is None:
+            return {**result, "status": "token_mismatch", "candidate": candidate}
+        paths[candidate] = candidate_ids[pivot : boundary + 1]
+
+    sampled_path = paths[called_action]
+    if not sampled_path or actual_ids[pivot : pivot + len(sampled_path)] != sampled_path:
+        return {**result, "status": "token_mismatch"}
+    if any(
+        candidate != called_action
+        and path[: min(len(path), len(sampled_path))] == sampled_path[: min(len(path), len(sampled_path))]
+        for candidate, path in paths.items()
+    ):
+        return {**result, "status": "ambiguous_boundary"}
+
+    nodes: list[dict[str, object]] = []
+    for depth, sampled_token in enumerate(sampled_path):
+        next_tokens = sorted(
+            {
+                path[depth]
+                for path in paths.values()
+                if len(path) > depth and path[:depth] == sampled_path[:depth]
+            }
+        )
+        if len(next_tokens) > 1:
+            if sampled_token not in next_tokens:
+                return {**result, "status": "token_mismatch"}
+            response_position = pivot + depth - len(context_token_ids)
+            if response_position < 0 or response_position >= len(turn_token_ids):
+                return {**result, "status": "token_mismatch"}
+            nodes.append({"position": response_position, "token_ids": next_tokens})
+
+    return {
+        **result,
+        "status": "matched" if nodes else "no_branch_nodes",
+        "nodes": nodes,
+        "observed_surface": observed_surface,
+    }
 
 
 def tokenize_action_surfaces(
@@ -152,7 +274,7 @@ def tokenize_action_surfaces(
     *,
     leading_text: str,
     actions: Sequence[str] = FIRST_TURN_RESTORATION_ACTIONS,
-    action_surfaces: Mapping[str, str] = SFT_THINKING_ACTION_SURFACES,
+    action_surfaces: Mapping[str, str] = CANONICAL_THINKING_ACTION_SURFACES,
 ) -> list[list[int]]:
     """Tokenize every complete legal action from one exact token boundary."""
 
@@ -170,29 +292,6 @@ def tokenize_action_surfaces(
     return tokenized_actions
 
 
-def tokenize_action_first_tokens(
-    tokenizer,
-    *,
-    leading_text: str,
-    actions: Sequence[str],
-    action_surfaces: Mapping[str, str] = ALL_TURN_ACTION_SURFACES,
-) -> list[int]:
-    """Tokenize context-specific first branches for every legal action."""
-
-    if len(actions) < 2:
-        raise ValueError("actions must contain at least two legal choices")
-
-    first_token_ids = []
-    for action in actions:
-        if action not in action_surfaces:
-            raise ValueError(f"missing model-facing surface for action {action!r}")
-        token_ids = tokenizer.encode(leading_text + action_surfaces[action], add_special_tokens=False)
-        if not token_ids:
-            raise RuntimeError(f"tokenizer produced no tokens for action {action!r}")
-        first_token_ids.append(int(token_ids[0]))
-    return first_token_ids
-
-
 def action_sequence_entropies(sequence_log_probs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """Return raw and normalized categorical entropy over complete action strings.
 
@@ -208,34 +307,4 @@ def action_sequence_entropies(sequence_log_probs: torch.Tensor) -> tuple[torch.T
     probabilities = normalized_log_probs.exp()
     entropy = -(probabilities * normalized_log_probs).sum(dim=-1)
     normalized_entropy = entropy / math.log(sequence_log_probs.shape[-1])
-    return entropy, normalized_entropy
-
-
-def first_token_action_entropies(
-    action_logits: torch.Tensor,
-    legal_action_mask: torch.Tensor | None = None,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Return raw and normalized entropy over legal action first-token logits."""
-
-    if action_logits.ndim < 1 or action_logits.shape[-1] < 2:
-        raise ValueError("action_logits must contain at least two action slots")
-
-    scores = action_logits.float()
-    if legal_action_mask is None:
-        legal_action_mask = torch.ones_like(scores, dtype=torch.bool)
-    else:
-        legal_action_mask = legal_action_mask.to(device=scores.device, dtype=torch.bool)
-        if legal_action_mask.shape != scores.shape:
-            raise ValueError("legal_action_mask must have the same shape as action_logits")
-
-    action_counts = legal_action_mask.sum(dim=-1)
-    if (action_counts < 2).any():
-        raise ValueError("every decision point must contain at least two legal actions")
-
-    masked_scores = scores.masked_fill(~legal_action_mask, torch.finfo(scores.dtype).min)
-    log_probs = torch.nn.functional.log_softmax(masked_scores, dim=-1)
-    probabilities = log_probs.exp()
-    entropy_terms = torch.where(legal_action_mask, probabilities * log_probs, torch.zeros_like(log_probs))
-    entropy = -entropy_terms.sum(dim=-1)
-    normalized_entropy = entropy / action_counts.to(torch.float32).log()
     return entropy, normalized_entropy

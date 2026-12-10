@@ -79,12 +79,8 @@ class ToolRegistry:
             raise ValueError("model-facing restoration action names must be unique")
 
         explicit_model_names = [tool.model_name for tool in self._tools.values()]
-        if any(explicit_model_names):
-            if not all(explicit_model_names):
-                raise ValueError("either every enabled restoration tool must define model_name or none may define it")
-            initials = [action[0] for action in self._model_to_runtime]
-            if len(initials) != len(set(initials)):
-                raise ValueError("model-facing restoration actions must have unique first characters")
+        if any(explicit_model_names) and not all(explicit_model_names):
+            raise ValueError("either every enabled restoration tool must define model_name or none may define it")
 
     @classmethod
     def from_yaml(cls, path: str | Path) -> ToolRegistry:
