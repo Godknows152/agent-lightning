@@ -61,7 +61,7 @@ def test_branch_locator_uses_first_thinking_mention_of_xml_action():
     context = "SYS:"
     turn = (
         "<think>compare fox with fog; choose fox</think>"
-        "<tool_call><parameter=action>fox</parameter></tool_call>"
+        "<tool_call><function=restore_image><parameter=action>fox</parameter></function></tool_call>"
     )
     result = locate_restoration_action_branches(
         _CharTokenizer(),
@@ -79,7 +79,10 @@ def test_branch_locator_uses_first_thinking_mention_of_xml_action():
 
 def test_branch_locator_fails_closed_when_xml_action_is_not_mentioned_in_thinking():
     context = "SYS:"
-    turn = "<think>choose the second candidate</think><parameter=action>fox</parameter>"
+    turn = (
+        "<think>choose the second candidate</think>"
+        "<tool_call><function=restore_image><parameter=action>fox</parameter></function></tool_call>"
+    )
     result = locate_restoration_action_branches(
         _CharTokenizer(),
         context_ids=[ord(char) + 1 for char in context],

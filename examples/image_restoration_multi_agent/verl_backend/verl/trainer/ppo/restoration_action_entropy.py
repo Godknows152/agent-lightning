@@ -22,6 +22,8 @@ from collections.abc import Mapping, Sequence
 
 import torch
 
+from .restoration_action_text import inspect_restoration_turn
+
 # Legal action choices as they appear in the canonical tool schema.
 RESTORATION_ACTIONS: tuple[str, ...] = (
     "real_esrgan",
@@ -161,82 +163,78 @@ def locate_restoration_action_branches(
     if not getattr(tokenizer, "is_fast", False):
         return {**result, "status": "slow_tokenizer"}
 
-    context_token_ids = [int(token_id) for token_id in context_ids]
     turn_token_ids = [int(token_id) for token_id in assistant_turn_ids]
-    actual_ids = context_token_ids + turn_token_ids
-    if not context_token_ids or not turn_token_ids:
+    if len(context_ids) == 0 or not turn_token_ids:
         return {**result, "status": "empty_context_or_turn"}
 
-    def decode(token_ids: Sequence[int]) -> str:
-        return tokenizer.decode(
-            list(token_ids),
-            skip_special_tokens=False,
-            clean_up_tokenization_spaces=False,
-        )
+    def decode(ids: Sequence[int]) -> str:
+        return tokenizer.decode(list(ids), skip_special_tokens=False, clean_up_tokenization_spaces=False)
 
-    text = decode(actual_ids)
-    encoded = tokenizer(text, add_special_tokens=False, return_offsets_mapping=True)
-    actual_encoded_ids = [int(token_id) for token_id in encoded["input_ids"]]
-    offsets = encoded["offset_mapping"]
-    if len(actual_encoded_ids) != len(actual_ids):
+    text = decode(turn_token_ids)
+    inspected = inspect_restoration_turn(text, actions)
+    if inspected.action is not None:
+        result["action"] = inspected.action
+    if inspected.span is None or inspected.action is None:
+        return {**result, "status": inspected.status}
+    begin, end = inspected.span
+    called_action = inspected.action
+    observed_surface = text[begin:end]
+    if observed_surface != called_action:
+        # A case-insensitive mention does not specify the casing of the alternatives.
+        return {**result, "status": "noncanonical_thinking_surface"}
+
+    # Locate the sampled token containing the first action character. Incomplete
+    # UTF-8 prefixes can decode with a replacement character. Use lengths only
+    # as a search hint and verify the decoded boundaries against the whole turn.
+    low, high = 0, len(turn_token_ids)
+    while low + 1 < high:
+        mid = (low + high) // 2
+        if len(decode(turn_token_ids[:mid])) <= begin:
+            low = mid
+        else:
+            high = mid
+    pivot = low
+    prefix = decode(turn_token_ids[:pivot])
+    if not text.startswith(prefix) or len(prefix) > begin:
         return {**result, "status": "token_mismatch"}
-    response_start = offsets[len(context_token_ids)][0] if len(context_token_ids) < len(offsets) else len(text)
-    think_end = text.find("</think>", response_start)
-    if think_end < 0:
-        return {**result, "status": "no_thinking"}
 
-    turn_text = text[response_start:]
-    called_values = re.findall(
-        r"<parameter\s*=\s*action\s*>\s*([^<]+?)\s*</parameter\s*>",
-        turn_text,
-        flags=re.IGNORECASE | re.DOTALL,
-    )
-    if len(called_values) != 1:
-        return {**result, "status": "missing_or_ambiguous_tool_action", "tool_action_count": len(called_values)}
-    surface_to_action = {action.casefold(): action for action in actions}
-    called_action = surface_to_action.get(called_values[0].strip().casefold())
-    if called_action is None:
-        return {**result, "status": "noncanonical_action"}
-    result["action"] = called_action
-
-    thinking_text = text[response_start:think_end]
-    action_pattern = re.compile(
-        rf"(?<![A-Za-z0-9_]){re.escape(called_action)}(?![A-Za-z0-9_])",
-        flags=re.IGNORECASE,
-    )
-    match = action_pattern.search(thinking_text)
-    if match is None:
-        return {**result, "status": "action_not_found_in_thinking"}
-    observed_surface = match.group(0)
-    begin = response_start + match.start()
-    end = response_start + match.end()
-    pivot = next((index for index, (left, right) in enumerate(offsets) if left <= begin < right), None)
-    if pivot is None or pivot < len(context_token_ids):
+    cursor = len(prefix)
+    pieces: list[str] = []
+    for token_id in turn_token_ids[pivot:]:
+        piece = decode([token_id])
+        if not piece or "\ufffd" in piece or not text.startswith(piece, cursor):
+            return {**result, "status": "token_mismatch"}
+        cursor += len(piece)
+        pieces.append(piece)
+        if cursor >= end:
+            break
+    if cursor < end or len(prefix) + len(pieces[0]) <= begin:
         return {**result, "status": "token_mismatch"}
-    if actual_encoded_ids[:pivot] != actual_ids[:pivot]:
-        return {**result, "status": "unstable_prefix"}
+    if decode(turn_token_ids[pivot + len(pieces) :]) != text[cursor:]:
+        return {**result, "status": "token_mismatch"}
 
-    paths: dict[str, list[int]] = {}
+    leading, trailing = text[len(prefix) : begin], text[end:cursor]
+    sampled_path = turn_token_ids[pivot : pivot + len(pieces)]
+    paths = {called_action: sampled_path}
     for candidate in actions:
-        candidate_end = begin + len(candidate)
-        candidate_text = text[:begin] + candidate + text[end:]
-        candidate_encoding = tokenizer(
-            candidate_text,
-            add_special_tokens=False,
-            return_offsets_mapping=True,
-        )
-        candidate_ids = [int(token_id) for token_id in candidate_encoding["input_ids"]]
-        candidate_offsets = candidate_encoding["offset_mapping"]
-        if candidate_ids[:pivot] != actual_ids[:pivot]:
-            return {**result, "status": "unstable_prefix", "candidate": candidate}
-        boundary = next((index for index, (_, right) in enumerate(candidate_offsets) if right > candidate_end), None)
-        if boundary is None:
+        if candidate == called_action:
+            continue
+        # Keep every complete sampled token compatible with this candidate so
+        # splitting a shared action prefix differently cannot create a fork.
+        remaining = leading + candidate + trailing
+        shared = 0
+        for piece in pieces:
+            if not remaining.startswith(piece):
+                break
+            remaining = remaining[len(piece) :]
+            shared += 1
+        if shared == len(pieces) or not remaining:
+            return {**result, "status": "ambiguous_boundary", "candidate": candidate}
+        suffix_ids = [int(t) for t in tokenizer(remaining, add_special_tokens=False)["input_ids"]]
+        if not suffix_ids or decode(suffix_ids) != remaining:
             return {**result, "status": "token_mismatch", "candidate": candidate}
-        paths[candidate] = candidate_ids[pivot : boundary + 1]
+        paths[candidate] = sampled_path[:shared] + suffix_ids
 
-    sampled_path = paths[called_action]
-    if not sampled_path or actual_ids[pivot : pivot + len(sampled_path)] != sampled_path:
-        return {**result, "status": "token_mismatch"}
     if any(
         candidate != called_action
         and path[: min(len(path), len(sampled_path))] == sampled_path[: min(len(path), len(sampled_path))]
@@ -256,7 +254,7 @@ def locate_restoration_action_branches(
         if len(next_tokens) > 1:
             if sampled_token not in next_tokens:
                 return {**result, "status": "token_mismatch"}
-            response_position = pivot + depth - len(context_token_ids)
+            response_position = pivot + depth
             if response_position < 0 or response_position >= len(turn_token_ids):
                 return {**result, "status": "token_mismatch"}
             nodes.append({"position": response_position, "token_ids": next_tokens})
