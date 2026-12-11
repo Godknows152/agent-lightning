@@ -521,3 +521,16 @@ def test_executed_stop_reward_is_recorded_separately() -> None:
     assert agent_data.stop_rewards == [-1.2]
     assert agent_data.successful_action_history == ["stop"]
     assert agent_data.total_tool_calls == 1
+
+
+def test_missing_action_penalty_uses_current_thought_and_canonical_called_action() -> None:
+    loop = _loop_with_text("")
+    data = _agent_data()
+    call = "<tool_call><function=restore_image><parameter=action>scunet</parameter></function></tool_call>"
+    loop._apply_action_point_penalty(data, "use `SCUNET`</think>" + call, "scunet")
+    loop._apply_action_point_penalty(data, "no closing tag" + call, "scunet")
+    loop._apply_action_point_penalty(data, "choose another</think>" + call.replace("scunet", "unknown"), "unknown")
+    assert data.tool_rewards == []
+    loop._apply_action_point_penalty(data, "choose scunet2</think>" + call, "scunet")
+    assert data.tool_rewards == [loop.ACTION_POINT_NOT_FOUND_PENALTY]
+    assert data.extra_fields["penalty_records"][0]["reason"] == "action_not_found_in_thinking"

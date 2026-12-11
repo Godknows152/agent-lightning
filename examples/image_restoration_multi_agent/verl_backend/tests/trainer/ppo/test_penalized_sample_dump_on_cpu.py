@@ -94,7 +94,8 @@ def test_dump_penalized_samples_saves_only_sampled_negative_records(tmp_path) ->
     assert len(samples) == 1
     assert samples[0]["batch_index"] in {0, 2}
     assert all(record["value"] < 0 for record in samples[0]["penalties"])
-    assert samples[0]["model_answers"]
+    expected_turns = {0: [[1, 2], [4]], 2: [[9, 10]]}
+    assert [answer["token_ids"] for answer in samples[0]["model_answers"]] == expected_turns[samples[0]["batch_index"]]
 
     output_path = tmp_path / "step_000007.jsonl"
     rows = [json.loads(line) for line in output_path.read_text(encoding="utf-8").splitlines()]

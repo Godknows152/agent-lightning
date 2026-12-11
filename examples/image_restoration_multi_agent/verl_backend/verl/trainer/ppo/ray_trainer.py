@@ -61,6 +61,7 @@ from verl.trainer.ppo.restoration_action_entropy import (
     locate_restoration_action_branches,
     tokenize_action_surfaces,
 )
+from verl.trainer.ppo.restoration_action_text import inspect_restoration_turn
 from verl.trainer.ppo.reward import extract_reward
 from verl.trainer.ppo.utils import (
     Role,
@@ -553,6 +554,7 @@ class RayPPOTrainer:
         return [
             {
                 "assistant_turn": index,
+                "token_ids": span,
                 "raw_text": self.tokenizer.decode(span, skip_special_tokens=False),
                 "visible_text": self.tokenizer.decode(span, skip_special_tokens=True),
             }
@@ -656,7 +658,10 @@ class RayPPOTrainer:
                 if record.get("model_response")
             ]
             if not triggering_answers:
-                triggering_answers = sample["model_answers"]
+                triggering_answers = [
+                    {key: value for key, value in answer.items() if key != "token_ids"}
+                    for answer in sample["model_answers"]
+                ]
             rows.append(
                 [
                     sample["step"],
@@ -1648,6 +1653,7 @@ class RayPPOTrainer:
 
         sample_turns: list[list[list[dict[str, object]]]] = []
         expected_turn_count = 0
+        written_turn_count = 0
         matched_turn_count = 0
         branch_node_count = 0
         status_counts: dict[str, int] = {}
@@ -1675,6 +1681,12 @@ class RayPPOTrainer:
             turns: list[list[dict[str, object]]] = []
             for turn_start, turn_end in generated_spans:
                 turn_ids = response_ids[turn_start:turn_end]
+                text = self.tokenizer.decode(turn_ids, skip_special_tokens=False, clean_up_tokenization_spaces=False)
+                decision = inspect_restoration_turn(text, ALL_TURN_RESTORATION_ACTIONS)
+                if decision.span is None:
+                    status_counts[decision.status] = status_counts.get(decision.status, 0) + 1
+                    continue
+                written_turn_count += 1
                 alignment = locate_restoration_action_branches(
                     self.tokenizer,
                     context_ids=[*prompt_ids, *response_ids[:turn_start]],
@@ -1732,6 +1744,11 @@ class RayPPOTrainer:
                     found[sample_index, turn_index, node_index] = True
 
         metrics = {
+            "actor/decision_branch_entropy_total_turns": float(expected_turn_count),
+            "actor/decision_branch_entropy_written_turns": float(written_turn_count),
+            "actor/decision_branch_entropy_matched_turns": float(matched_turn_count),
+            "actor/decision_branch_entropy_written_turn_rate": written_turn_count / max(expected_turn_count, 1),
+            "actor/decision_branch_entropy_matched_given_written_rate": matched_turn_count / max(written_turn_count, 1),
             "actor/decision_branch_entropy_matched_turn_rate": matched_turn_count / max(expected_turn_count, 1),
             "actor/decision_branch_entropy_nodes_per_trajectory": branch_node_count / max(bsz, 1),
         }

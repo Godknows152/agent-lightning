@@ -36,6 +36,8 @@ from verl.experimental.agent_loop.tool_parser import FunctionCall, ToolParser
 from verl.experimental.agent_loop.utils import build_gpt_oss_tool_response_text
 from verl.tools.schemas import OpenAIFunctionToolSchema, ToolResponse
 from verl.tools.utils.tool_registry import initialize_tools_from_config
+from verl.trainer.ppo.restoration_action_entropy import ALL_TURN_RESTORATION_ACTIONS
+from verl.trainer.ppo.restoration_action_text import inspect_parsed_action, thinking_bounds
 from verl.utils.profiler import simple_timer
 from verl.utils.rollout_trace import rollout_trace_op
 from verl.workers.rollout.replica import TokenOutput
@@ -301,38 +303,14 @@ class ToolAgentLoop(AgentLoopBase):
                 response_len=response_len,
             )
 
-    @classmethod
-    def _extract_thinking_text(cls, response_text: str) -> str | None:
-        """Extract thinking from a generated continuation with an implicit prompt prefix."""
-        close_tag = "</think>"
-        if response_text.count(close_tag) != 1:
-            return None
-
-        close_index = response_text.index(close_tag)
-        open_tag = "<think>"
-        open_count = response_text.count(open_tag)
-        if open_count > 1:
-            return None
-        if open_count == 1:
-            open_index = response_text.index(open_tag)
-            if open_index > close_index:
-                return None
-            return response_text[open_index + len(open_tag) : close_index]
-
-        # The chat template already emitted <think>; generated text starts inside it.
-        return response_text[:close_index]
-
-    @classmethod
-    def _has_valid_think_block(cls, response_text: str) -> bool:
-        """Return whether the generated continuation closes its implicit/explicit think block."""
-        return cls._extract_thinking_text(response_text) is not None
+    @staticmethod
+    def _has_valid_think_block(response_text: str) -> bool:
+        return thinking_bounds(response_text) is not None
 
     def _apply_action_point_penalty(self, agent_data: AgentData, response_text: str, action: str) -> None:
-        """Penalize a valid tool choice absent from a properly closed think block."""
-        thinking_text = self._extract_thinking_text(response_text)
-        if thinking_text is None:
-            return
-        if re.search(rf"(?<![A-Za-z0-9_]){re.escape(action)}(?![A-Za-z0-9_])", thinking_text, re.IGNORECASE):
+        """Penalize only a parsed canonical choice whose name is absent in the current thought."""
+        decision = inspect_parsed_action(response_text, action, ALL_TURN_RESTORATION_ACTIONS)
+        if decision.status != "action_not_found_in_thinking":
             return
         agent_data.tool_rewards.append(self.ACTION_POINT_NOT_FOUND_PENALTY)
         agent_data.extra_fields["action_point_not_found_penalty"] = float(
