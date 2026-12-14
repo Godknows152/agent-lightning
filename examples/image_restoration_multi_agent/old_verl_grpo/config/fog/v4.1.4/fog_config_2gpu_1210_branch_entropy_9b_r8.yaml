@@ -13,6 +13,8 @@ defaults:
 data:
   train_files:
     - examples/image_restoration_multi_agent/old_verl_grpo/data/1208/fog_train.parquet
+  # With three trajectories per image, keep each validation batch at the training load (16 x 3).
+  val_batch_size: ${data.train_batch_size}
   val_files:
     - examples/image_restoration_multi_agent/old_verl_grpo/data/1208/fog_val.parquet
   apply_chat_template_kwargs:
@@ -29,6 +31,13 @@ actor_rollout_ref:
     reference_lora_adapter_path: null
   rollout:
     name: vllm
+    # Inherit the training distribution and trajectory count, including CLI overrides.
+    val_kwargs:
+      do_sample: ${actor_rollout_ref.rollout.do_sample}
+      temperature: ${actor_rollout_ref.rollout.temperature}
+      top_p: ${actor_rollout_ref.rollout.top_p}
+      top_k: ${actor_rollout_ref.rollout.top_k}
+      n: ${actor_rollout_ref.rollout.n}
     tensor_model_parallel_size: 2
     gpu_memory_utilization: 0.2
     max_num_seqs: 48
