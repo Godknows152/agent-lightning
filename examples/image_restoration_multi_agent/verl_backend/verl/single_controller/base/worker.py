@@ -276,6 +276,12 @@ class Worker(WorkerHelper):
             # so we need to set local rank when the flag is set.
             device_name = "NPU" if is_npu_available else "GPU"
             local_rank = ray.get_runtime_context().get_accelerator_ids()[device_name][0]
+            # Opt-in for a fully visible Ray GPU subset: Ray reports physical IDs, torch uses local ordinals.
+            expected = os.environ.get("VERL_EXPECTED_GPU_PAIR")
+            if device_name == "GPU" and expected:
+                if cuda_val != expected or str(local_rank) not in expected.split(","):
+                    raise RuntimeError(f"GPU allocation mismatch: Ray={local_rank}, visible={cuda_val}, pair={expected}")
+                local_rank = str(expected.split(",").index(str(local_rank)))
             os.environ["LOCAL_RANK"] = local_rank
             get_torch_device().set_device(int(local_rank))
 
