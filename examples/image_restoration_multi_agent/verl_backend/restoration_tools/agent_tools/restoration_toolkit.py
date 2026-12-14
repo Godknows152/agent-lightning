@@ -158,6 +158,8 @@ class RestorationToolkit:
                 self.model_device_map[model_name] = self.model_devices[idx % len(self.model_devices)]
 
         self.models = {}
+        # Keep parked models invisible to inference and the normal active-device map.
+        self._parked_models: dict[str, tuple[torch.nn.Module, str]] = {}
         self.preload = preload
         self.auto_unload = auto_unload
 
@@ -188,6 +190,64 @@ class RestorationToolkit:
         """Resolve target device for a restoration model."""
         return self.model_device_map.get(model_name, self.device)
 
+    @staticmethod
+    def _move_model(name: str, model: torch.nn.Module, device: str) -> None:
+        """Move registered state and the extra tensors used by CycleGAN_Turbo."""
+        model.to(device)
+        if name in ("turbo_rain", "turbo_snow"):
+            # CycleGAN_Turbo and its scheduler store these outside registered buffers.
+            model.timesteps = model.timesteps.to(device)
+            model.sched.timesteps = model.sched.timesteps.to(device)
+            model.sched.alphas_cumprod = model.sched.alphas_cumprod.to(device)
+            if device == "cpu":
+                # The patched VAE caches per-image skip activations until its next forward.
+                for module in model.modules():
+                    for attr in ("current_down_blocks", "incoming_skip_acts"):
+                        if attr in vars(module):
+                            setattr(module, attr, None)
+
+    def park_models_on_cpu(self) -> int:
+        """Park idle inference modules between rollouts; drop unsupported wrappers for cold reload.
+
+        Caller must drain this toolkit's worker first. Other toolkits may transfer concurrently.
+        """
+        devices = set(self.model_loaded_devices.values())
+        count = 0
+        for name in list(self.models):
+            model = self.models.pop(name)
+            device = self.model_loaded_devices.pop(name, self._resolve_model_device(name))
+            try:
+                if not isinstance(model, torch.nn.Module):
+                    logger.info("Reloading non-module restoration wrapper %s next rollout", name)
+                    continue
+                self._move_model(name, model, "cpu")
+                self._parked_models[name] = (model, device)
+                count += 1
+            except Exception as exc:
+                logger.warning("CPU parking failed for %s; will cold reload: %s", name, exc)
+            finally:
+                del model
+        for dev in devices:
+            if torch.device(dev).type == "cuda":
+                with torch.cuda.device(dev):
+                    torch.cuda.empty_cache()
+        return count
+
+    def _resume_single_model(self, name: str) -> bool:
+        model, device = self._parked_models.pop(name)
+        try:
+            self._move_model(name, model, device)
+        except Exception as exc:
+            logger.warning("Resume failed for %s on %s; will cold reload: %s", name, device, exc)
+            return False
+        self.models[name] = model
+        self.model_loaded_devices[name] = device
+        return True
+
+    def resume_models_on_gpu(self) -> int:
+        """Restore parked modules to their original devices; call load_models afterwards for misses."""
+        return sum(self._resume_single_model(name) for name in list(self._parked_models))
+
     def load_single_model(self, model_name):
         """
         Load a single model to the device.
@@ -206,6 +266,8 @@ class RestorationToolkit:
 
         with _MODEL_LOAD_LOCK:
             if model_name in self.models:
+                return self.models[model_name]
+            if model_name in self._parked_models and self._resume_single_model(model_name):
                 return self.models[model_name]
 
             try:
@@ -281,6 +343,7 @@ class RestorationToolkit:
         Args:
             model_name: Name of the model to unload
         """
+        self._parked_models.pop(model_name, None)
         if model_name not in self.models:
             return
 
@@ -300,6 +363,7 @@ class RestorationToolkit:
         """
         Unload all models from GPU memory.
         """
+        self._parked_models.clear()
         model_names = list(self.models.keys())
         for model_name in model_names:
             self.unload_single_model(model_name)
