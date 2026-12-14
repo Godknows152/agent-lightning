@@ -106,41 +106,6 @@ def find_called_restoration_action(
     return None
 
 
-def find_restoration_decision_in_assistant_turn(
-    text: str,
-    *,
-    legal_actions: Sequence[str],
-    action_surfaces: Mapping[str, str] = ALL_TURN_ACTION_SURFACES,
-) -> tuple[int, str] | None:
-    """Locate the called action's first occurrence in one assistant thinking block."""
-
-    think_end = text.find("</think>")
-    if think_end == -1:
-        return None
-
-    action = find_called_restoration_action(
-        text,
-        legal_actions=legal_actions,
-        action_surfaces=action_surfaces,
-    )
-    if action is None:
-        return None
-
-    matches = [
-        match
-        for surface in action_match_variants(action)
-        for match in re.finditer(
-            rf"(?<![A-Za-z0-9_]){re.escape(surface)}(?![A-Za-z0-9_])",
-            text[:think_end],
-            flags=re.IGNORECASE,
-        )
-    ]
-    if not matches:
-        return None
-    match = min(matches, key=lambda item: item.start())
-    return match.start(), action
-
-
 def locate_restoration_action_branches(
     tokenizer,
     *,
@@ -148,16 +113,13 @@ def locate_restoration_action_branches(
     assistant_turn_ids: Sequence[int],
     legal_actions: Sequence[str] = ALL_TURN_RESTORATION_ACTIONS,
 ) -> dict[str, object]:
-    """Locate trie branches at the first in-think occurrence of the final action.
+    """Align every whole-name mention of this turn's XML action on the sampled token path.
 
-    The final action is parsed from this assistant turn's XML tool call. Its first
-    whole-word occurrence before the turn's ``</think>`` is the action-selection
-    point used to replace the action with each legal candidate. Returned positions
-    index target tokens relative to the assistant span; rollout IDs are unchanged.
+    The trainer has no logits. Only the Actor can choose a site. Failed alignments
+    are local to one occurrence, never grounds for rejecting its siblings.
     """
-
     actions = sorted(set(legal_actions))
-    result: dict[str, object] = {"status": "no_action", "nodes": [], "candidate_count": len(actions)}
+    result: dict[str, object] = {"status": "no_action", "sites": [], "written": False, "candidate_count": len(actions)}
     if len(actions) < 2:
         return {**result, "status": "insufficient_actions"}
     if not getattr(tokenizer, "is_fast", False):
@@ -174,14 +136,36 @@ def locate_restoration_action_branches(
     inspected = inspect_restoration_turn(text, actions)
     if inspected.action is not None:
         result["action"] = inspected.action
-    if inspected.span is None or inspected.action is None:
+    if not inspected.spans or inspected.action is None:
         return {**result, "status": inspected.status}
-    begin, end = inspected.span
-    called_action = inspected.action
+    sites = []
+    failures = []
+    for span in inspected.spans:
+        site = _align_mention(tokenizer, turn_token_ids, text, span, inspected.action, actions)
+        if site["status"] == "matched":
+            sites.append(site)
+        else:
+            failures.append(site["status"])
+    return {
+        **result,
+        "written": True,
+        "status": "matched" if sites else failures[0],
+        "sites": sites,
+        "failed_mentions": len(failures),
+    }
+
+
+def _align_mention(
+    tokenizer, turn_token_ids: list[int], text: str, span: tuple[int, int], called_action: str, actions: list[str]
+) -> dict[str, object]:
+    def decode(ids: Sequence[int]) -> str:
+        return tokenizer.decode(list(ids), skip_special_tokens=False, clean_up_tokenization_spaces=False)
+
+    begin, end = span
     observed_surface = text[begin:end]
     if observed_surface != called_action:
         # A case-insensitive mention does not specify the casing of the alternatives.
-        return {**result, "status": "noncanonical_thinking_surface"}
+        return {"status": "noncanonical_thinking_surface"}
 
     # Locate the sampled token containing the first action character. Incomplete
     # UTF-8 prefixes can decode with a replacement character. Use lengths only
@@ -196,22 +180,22 @@ def locate_restoration_action_branches(
     pivot = low
     prefix = decode(turn_token_ids[:pivot])
     if not text.startswith(prefix) or len(prefix) > begin:
-        return {**result, "status": "token_mismatch"}
+        return {"status": "token_mismatch"}
 
     cursor = len(prefix)
     pieces: list[str] = []
     for token_id in turn_token_ids[pivot:]:
         piece = decode([token_id])
         if not piece or "\ufffd" in piece or not text.startswith(piece, cursor):
-            return {**result, "status": "token_mismatch"}
+            return {"status": "token_mismatch"}
         cursor += len(piece)
         pieces.append(piece)
         if cursor >= end:
             break
     if cursor < end or len(prefix) + len(pieces[0]) <= begin:
-        return {**result, "status": "token_mismatch"}
+        return {"status": "token_mismatch"}
     if decode(turn_token_ids[pivot + len(pieces) :]) != text[cursor:]:
-        return {**result, "status": "token_mismatch"}
+        return {"status": "token_mismatch"}
 
     leading, trailing = text[len(prefix) : begin], text[end:cursor]
     sampled_path = turn_token_ids[pivot : pivot + len(pieces)]
@@ -229,10 +213,10 @@ def locate_restoration_action_branches(
             remaining = remaining[len(piece) :]
             shared += 1
         if shared == len(pieces) or not remaining:
-            return {**result, "status": "ambiguous_boundary", "candidate": candidate}
+            return {"status": "ambiguous_boundary", "candidate": candidate}
         suffix_ids = [int(t) for t in tokenizer(remaining, add_special_tokens=False)["input_ids"]]
         if not suffix_ids or decode(suffix_ids) != remaining:
-            return {**result, "status": "token_mismatch", "candidate": candidate}
+            return {"status": "token_mismatch", "candidate": candidate}
         paths[candidate] = sampled_path[:shared] + suffix_ids
 
     if any(
@@ -240,7 +224,7 @@ def locate_restoration_action_branches(
         and path[: min(len(path), len(sampled_path))] == sampled_path[: min(len(path), len(sampled_path))]
         for candidate, path in paths.items()
     ):
-        return {**result, "status": "ambiguous_boundary"}
+        return {"status": "ambiguous_boundary"}
 
     nodes: list[dict[str, object]] = []
     for depth, sampled_token in enumerate(sampled_path):
@@ -253,17 +237,18 @@ def locate_restoration_action_branches(
         )
         if len(next_tokens) > 1:
             if sampled_token not in next_tokens:
-                return {**result, "status": "token_mismatch"}
+                return {"status": "token_mismatch"}
             response_position = pivot + depth
             if response_position < 0 or response_position >= len(turn_token_ids):
-                return {**result, "status": "token_mismatch"}
+                return {"status": "token_mismatch"}
             nodes.append({"position": response_position, "token_ids": next_tokens})
 
     return {
-        **result,
         "status": "matched" if nodes else "no_branch_nodes",
         "nodes": nodes,
-        "observed_surface": observed_surface,
+        "span": span,
+        "pivot": pivot,
+        "paths": paths,
     }
 
 

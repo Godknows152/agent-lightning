@@ -11,7 +11,7 @@ from dataclasses import dataclass
 class TurnActionText:
     status: str
     action: str | None = None
-    span: tuple[int, int] | None = None
+    spans: tuple[tuple[int, int], ...] = ()
 
 
 def thinking_bounds(text: str) -> tuple[int, int] | None:
@@ -24,7 +24,7 @@ def thinking_bounds(text: str) -> tuple[int, int] | None:
 
 
 def inspect_restoration_turn(text: str, legal_actions: Sequence[str]) -> TurnActionText:
-    """Resolve the emitted XML action and its first whole-name mention in this thought."""
+    """Resolve the emitted XML action and all its whole-name mentions in this thought."""
     bounds = thinking_bounds(text)
     if bounds is None:
         return TurnActionText("no_thinking")
@@ -41,21 +41,10 @@ def inspect_restoration_turn(text: str, legal_actions: Sequence[str]) -> TurnAct
     return _inspect_called_action(text, bounds, action)
 
 
-def inspect_parsed_action(text: str, action: str, legal_actions: Sequence[str]) -> TurnActionText:
-    """Inspect the actual action accepted by the rollout parser, including its XML fallbacks."""
-    bounds = thinking_bounds(text)
-    if bounds is None:
-        return TurnActionText("no_thinking")
-    name = next((name for name in legal_actions if name.casefold() == action.strip().casefold()), None)
-    if name is None:
-        return TurnActionText("noncanonical_action")
-    return _inspect_called_action(text, bounds, name)
-
-
 def _inspect_called_action(text: str, bounds: tuple[int, int], action: str) -> TurnActionText:
     start, end = bounds
     pattern = re.compile(rf"(?<![A-Za-z0-9_]){re.escape(action)}(?![A-Za-z0-9_])", re.IGNORECASE)
-    match = pattern.search(text, start, end)
-    if match is None:
+    spans = tuple(match.span() for match in pattern.finditer(text, start, end))
+    if not spans:
         return TurnActionText("action_not_found_in_thinking", action)
-    return TurnActionText("written", action, match.span())
+    return TurnActionText("written", action, spans)

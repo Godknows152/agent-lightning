@@ -43,12 +43,12 @@ def test_shared_noncanonical_tokens_and_merged_separator(qwen, separator, first_
         return qwen.encode(text, add_special_tokens=False)
 
     action, near, other = "focalnet_dehaze", "focalnet_desnow", "stop"
-    prefix = encode("<think>🐉 consider stop, then ") + encode("re") + encode("store")
+    prefix = encode(f"<think>🐉 consider {action.upper()} and stop, then ") + encode("re") + encode("store")
     pieces = [first_piece, "o", "cal", "net", "_de", "h", "aze"]
     sampled = [token for piece in pieces for token in encode(piece)]
     assert len(sampled) == len(pieces)
     assert sampled != encode(separator + action)
-    turn = prefix + sampled + encode(f". Reconsider {action}.</think>" + tool_call(action))
+    turn = prefix + sampled + encode(". Not stop.</think>" + tool_call(action))
     result = locate_restoration_action_branches(
         CheckedTokenizer(qwen, {separator + other, "snow"}),
         context_ids=encode("irrelevant full history " * 80),
@@ -56,11 +56,13 @@ def test_shared_noncanonical_tokens_and_merged_separator(qwen, separator, first_
         legal_actions=[action, near, other],
     )
     assert result["status"] == "matched"
-    assert result["nodes"] == [
+    assert result["failed_mentions"] == 1
+    assert len(result["sites"]) == 1
+    assert result["sites"][0]["nodes"] == [
         {"position": len(prefix), "token_ids": sorted([sampled[0], encode(separator + other)[0]])},
         {"position": len(prefix) + 5, "token_ids": sorted([sampled[5], encode("snow")[0]])},
     ]
-    for node in result["nodes"]:
+    for node in result["sites"][0]["nodes"]:
         assert turn[node["position"]] in node["token_ids"]
 
 
@@ -77,4 +79,4 @@ def test_missing_or_ambiguous_decision_has_no_actor_nodes(qwen, thinking, xml, a
     turn = qwen.encode("<think>" + thinking + "</think>" + xml, add_special_tokens=False)
     result = locate_restoration_action_branches(qwen, context_ids=[1], assistant_turn_ids=turn, legal_actions=actions)
     assert result["status"] == expected
-    assert result["nodes"] == []
+    assert result["sites"] == []
