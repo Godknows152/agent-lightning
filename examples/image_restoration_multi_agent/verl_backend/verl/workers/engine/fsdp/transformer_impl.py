@@ -63,6 +63,7 @@ from verl.utils.fsdp_utils import (
 from verl.utils.model import convert_weight_keys, extract_multi_modal_inputs
 from verl.utils.metric import Metric
 from verl.utils.py_functional import convert_to_regular_types
+from verl.utils.restoration_profile import replay_timer
 from verl.utils.torch_functional import logprobs_from_logits
 from verl.utils.ulysses import (
     gather_outputs_and_unpad,
@@ -81,6 +82,50 @@ logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 
 device_name = get_device_name()
+
+
+def _decision_prediction_offsets(data: TensorDict, packed: bool) -> torch.Tensor:
+    """Logit row predicting response token zero, with left padding removed."""
+    offsets = data["input_ids"].offsets()
+    prompt_width = data["prompts"].shape[1]
+    response_lengths = data["attention_mask"][:, prompt_width:].sum(-1).long()
+    base = offsets.diff() - response_lengths - 1
+    return base + offsets[:-1] if packed else base
+
+
+def _decision_coordinates(data, samples, positions, packed):
+    if "restoration_logit_rows" in data:
+        rows = data["restoration_logit_rows"][samples, positions]
+        if (rows < 0).any():
+            raise ValueError("Branch position points outside the generated answer")
+        return torch.zeros_like(samples), rows
+    rows = _decision_prediction_offsets(data, packed)[samples] + positions
+    return (torch.zeros_like(samples) if packed else samples), rows
+
+
+@torch.no_grad()
+def _max_entropy_mentions(data: TensorDict, logits: torch.Tensor) -> torch.Tensor:
+    """Choose one mention per turn by raw entropy over unique legal root tokens.
+
+    Use only sparse legal-token logits (not a [mentions, vocabulary] copy).
+    Sites are in text order; argmax breaks exact ties at the earliest valid site.
+    An empty turn uses slot zero with its node mask still entirely false.
+    """
+    valid = data["decision_branch_found"][..., 0]
+    if valid.size(-1) == 1:
+        return valid.new_zeros(valid.shape[:2], dtype=torch.long)
+    packed = tu.get_non_tensor_data(data=data, key="use_remove_padding", default=True)
+    batch, turn, site = valid.nonzero(as_tuple=True)
+    positions = data["decision_branch_response_index"][batch, turn, site, 0]
+    sequences, rows = _decision_coordinates(data, batch, positions, packed)
+    ids = data["decision_branch_candidate_token_ids"][batch, turn, site, 0].long()
+    mask = data["decision_branch_candidate_mask"][batch, turn, site, 0].bool()
+    values = logits[sequences[:, None], rows[:, None], ids]
+    log_p = values.float().masked_fill(~mask, -torch.inf).log_softmax(-1)
+    entropy = -(log_p.exp() * log_p.masked_fill(~mask, 0.0)).sum(-1)
+    scores = entropy.new_full(valid.shape, -torch.inf)
+    scores[batch, turn, site] = entropy
+    return scores.argmax(-1)
 
 
 def _build_decision_action_candidate_chunk(
@@ -366,6 +411,21 @@ class FSDPEngine(BaseEngine):
                     model_config=self.model_config.hf_config,
                     trust_remote_code=self.model_config.trust_remote_code,
                 )
+
+            if os.getenv("VERL_REQUIRE_QWEN35_FAST") == "1" and module.config.model_type == "qwen3_5":
+                from transformers.models.qwen3_5 import modeling_qwen3_5 as q35
+
+                blocks = [b for b in module.modules() if isinstance(b, q35.Qwen3_5GatedDeltaNet)]
+                expected = module.config.text_config.layer_types.count("linear_attention")
+                active = sum(
+                    b.causal_conv1d_fn is not None
+                    and b.chunk_gated_delta_rule is q35.chunk_gated_delta_rule
+                    and b.causal_conv1d_fn is q35.causal_conv1d_fn
+                    for b in blocks
+                )
+                if not q35.is_fast_path_available or not expected or active != len(blocks) or active != expected:
+                    raise RuntimeError(f"Qwen3.5 fast linear attention required: {active}/{expected} layers active")
+                print(f"Qwen3.5 FLA + causal-conv1d verified: {active}/{expected}, ref={self.engine_config.forward_only}")
 
             use_liger = self.model_config.use_liger
             # Apply Liger kernel; disable fused_linear_cross_entropy (conflicts with verl's forward patching)
@@ -739,9 +799,9 @@ class FSDPEngine(BaseEngine):
                 batch_num_decision_points, op=torch.distributed.ReduceOp.SUM, group=self.get_data_parallel_group()
             )
             tu.assign_non_tensor(data, batch_num_decision_points=int(batch_num_decision_points.item()))
-        if "decision_branch_found" in data:
+        if "decision_branch_found" in data and "decision_action_token_ids" not in data:
             branch_found = data["decision_branch_found"]
-            batch_num_branch_trajectories = branch_found.any(dim=(1, 2)).sum().to(get_device_id())
+            batch_num_branch_trajectories = branch_found.flatten(1).any(dim=1).sum().to(get_device_id())
             torch.distributed.all_reduce(
                 batch_num_branch_trajectories,
                 op=torch.distributed.ReduceOp.SUM,
@@ -749,6 +809,16 @@ class FSDPEngine(BaseEngine):
             )
             tu.assign_non_tensor(data, batch_num_branch_trajectories=int(batch_num_branch_trajectories.item()))
         tu.assign_non_tensor(data, dp_size=self.get_data_parallel_size())
+
+        if "restoration_turn_contexts" in data:
+            prefix = "VERL_REPLAY_INFER" if forward_only else "VERL_REPLAY_ACTOR"
+            token_limit = int(os.getenv(f"{prefix}_TOKENS", "0"))
+            if token_limit:
+                from .restoration_buckets import run_buckets
+
+                target_limit = int(os.getenv(f"{prefix}_TARGETS", str(token_limit)))
+                result = run_buckets(self, data, loss_function, forward_only, token_limit, target_limit, get_device_id())
+                return postprocess_batch_func(output_lst=[result], indices=None, data=data)
 
         micro_batches, indices = prepare_micro_batches(
             data=data, dp_group=self.get_data_parallel_group(), same_micro_num_in_dp=True
@@ -763,7 +833,8 @@ class FSDPEngine(BaseEngine):
                 loss, meta_info = self.forward_step(micro_batch, loss_function=loss_function, forward_only=forward_only)
 
                 if not forward_only and not meta_info.pop("_loss_already_backwarded", False):
-                    loss.backward()
+                    with replay_timer("model_backward"):
+                        loss.backward()
 
             output_lst.append(meta_info)
 
@@ -786,26 +857,27 @@ class FSDPEngine(BaseEngine):
         Returns:
             grad_norm (float): Norm of gradients before clipping.
         """
-        assert self.optimizer_config.clip_grad is not None
+        with replay_timer("optimizer"):
+            assert self.optimizer_config.clip_grad is not None
 
-        if isinstance(self.module, FSDP):
-            grad_norm = self.module.clip_grad_norm_(self.optimizer_config.clip_grad)
-        elif isinstance(self.module, FSDPModule):
-            grad_norm = fsdp2_clip_grad_norm_(self.module.parameters(), max_norm=self.optimizer_config.clip_grad)
-        else:
-            grad_norm = torch.nn.utils.clip_grad_norm_(
-                self.module.parameters(), max_norm=self.optimizer_config.clip_grad
-            )
+            if isinstance(self.module, FSDP):
+                grad_norm = self.module.clip_grad_norm_(self.optimizer_config.clip_grad)
+            elif isinstance(self.module, FSDPModule):
+                grad_norm = fsdp2_clip_grad_norm_(self.module.parameters(), max_norm=self.optimizer_config.clip_grad)
+            else:
+                grad_norm = torch.nn.utils.clip_grad_norm_(
+                    self.module.parameters(), max_norm=self.optimizer_config.clip_grad
+                )
 
-        if isinstance(grad_norm, DTensor):
-            grad_norm = grad_norm.full_tensor()
+            if isinstance(grad_norm, DTensor):
+                grad_norm = grad_norm.full_tensor()
 
-        # if grad_norm is not finite, skip the update
-        if not torch.isfinite(grad_norm):
-            print(f"WARN: grad_norm is not finite: {grad_norm}")
-            self.optimizer.zero_grad()
-        else:
-            self.optimizer.step()
+            # if grad_norm is not finite, skip the update
+            if not torch.isfinite(grad_norm):
+                print(f"WARN: grad_norm is not finite: {grad_norm}")
+                self.optimizer.zero_grad()
+            else:
+                self.optimizer.step()
 
         if self._qat_enabled:
             from verl.utils.qat.core import invalidate_all_scales
@@ -837,16 +909,18 @@ class FSDPEngine(BaseEngine):
 
         assert device in (device_name, "cpu")
         if device == device_name:
-            if model:
-                load_fsdp_model_to_gpu(self.module)
-            if optimizer and self.optimizer is not None:
-                load_fsdp_optimizer(self.optimizer, device)
-            gc.collect()
+            with replay_timer("fsdp_load"):
+                if model:
+                    load_fsdp_model_to_gpu(self.module)
+                if optimizer and self.optimizer is not None:
+                    load_fsdp_optimizer(self.optimizer, device)
+                gc.collect()
         elif device == "cpu":
-            if model:
-                offload_fsdp_model_to_cpu(self.module)
-            if optimizer and self.optimizer is not None:
-                offload_fsdp_optimizer(self.optimizer)
+            with replay_timer("fsdp_offload"):
+                if model:
+                    offload_fsdp_model_to_cpu(self.module)
+                if optimizer and self.optimizer is not None:
+                    offload_fsdp_optimizer(self.optimizer)
         else:
             raise ValueError(f"Invalid device type: {device}")
 
@@ -1295,40 +1369,35 @@ class FSDPEngineWithLMHead(FSDPEngine):
         micro_batch: TensorDict,
         model_logits: torch.Tensor,
         standard_log_probs: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Compute differentiable legal-token entropy at sampled trie branches."""
 
         if self.use_ulysses_sp:
             raise NotImplementedError("decision branch entropy does not support Ulysses sequence parallelism")
         if tu.get_non_tensor_data(data=micro_batch, key="use_fused_kernels", default=False):
             raise NotImplementedError("decision branch entropy does not support fused model outputs")
-        response_indices = micro_batch["decision_branch_response_index"]
-        candidate_ids = micro_batch["decision_branch_candidate_token_ids"].long()
-        candidate_mask = micro_batch["decision_branch_candidate_mask"].bool()
-        found = micro_batch["decision_branch_found"].bool()
+        winners = _max_entropy_mentions(micro_batch, model_logits)
+        samples = torch.arange(winners.size(0), device=winners.device)[:, None]
+        turns = torch.arange(winners.size(1), device=winners.device)[None, :]
+        chosen = (samples, turns, winners)
+        response_indices = micro_batch["decision_branch_response_index"][chosen]
+        candidate_ids = micro_batch["decision_branch_candidate_token_ids"][chosen].long()
+        candidate_mask = micro_batch["decision_branch_candidate_mask"][chosen].bool()
+        found = micro_batch["decision_branch_found"][chosen].bool()
         batch_size, max_turns, max_nodes = found.shape
         zero = standard_log_probs.values().sum() * 0.0
         output_shape = (batch_size, max_turns, max_nodes)
         empty = zero.expand(output_shape)
         if not found.any():
-            return empty, empty.clone(), empty.clone()
+            return empty, empty.clone(), empty.clone(), found
 
         sample_indices, turn_indices, node_indices = found.nonzero(as_tuple=True)
         selected_response_indices = response_indices[sample_indices, turn_indices, node_indices]
-        input_offsets = micro_batch["input_ids"].offsets()
-        sequence_lengths = input_offsets.diff()
-        prompt_width = micro_batch["prompts"].shape[1]
-        response_lengths = micro_batch["attention_mask"][:, prompt_width:].sum(dim=-1).long()
-        prediction_indices = (
-            sequence_lengths[sample_indices] - response_lengths[sample_indices] - 1 + selected_response_indices
-        )
         use_remove_padding = tu.get_non_tensor_data(data=micro_batch, key="use_remove_padding", default=True)
-        if use_remove_padding:
-            logits_rmpad = model_logits.squeeze(0)
-            prediction_indices = input_offsets[sample_indices] + prediction_indices
-            branch_logits = logits_rmpad[prediction_indices]
-        else:
-            branch_logits = model_logits[sample_indices, prediction_indices]
+        sequences, prediction_indices = _decision_coordinates(
+            micro_batch, sample_indices, selected_response_indices, use_remove_padding
+        )
+        branch_logits = model_logits[sequences, prediction_indices]
 
         selected_candidate_ids = candidate_ids[sample_indices, turn_indices, node_indices]
         selected_candidate_mask = candidate_mask[sample_indices, turn_indices, node_indices]
@@ -1345,12 +1414,13 @@ class FSDPEngineWithLMHead(FSDPEngine):
         def scatter(values: torch.Tensor) -> torch.Tensor:
             return empty.clone().index_put((sample_indices, turn_indices, node_indices), values)
 
-        return scatter(raw_entropy), scatter(normalized_entropy), scatter(legal_mass)
+        return scatter(raw_entropy), scatter(normalized_entropy), scatter(legal_mass), found
 
     def _compute_decision_action_entropies(
         self,
         micro_batch: TensorDict,
         standard_log_probs: torch.Tensor,
+        model_logits: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Teacher-force all legal action strings and keep their entropy differentiable."""
 
@@ -1365,6 +1435,14 @@ class FSDPEngineWithLMHead(FSDPEngine):
         action_token_ids = micro_batch["decision_action_token_ids"]
         action_token_mask = micro_batch["decision_action_token_mask"]
         found = micro_batch["decision_action_found"].to(torch.float32)
+        if action_token_ids.ndim == 4:
+            if model_logits is None:
+                raise ValueError("current Actor logits required for full-action mention selection")
+            winners = _max_entropy_mentions(micro_batch, model_logits)[:, 0]
+            samples = torch.arange(winners.size(0), device=winners.device)
+            sequence_indices = sequence_indices[samples, winners]
+            action_token_ids = action_token_ids[samples, winners]
+            action_token_mask = action_token_mask[samples, winners]
         batch_size, num_actions, _ = action_token_ids.shape
         if num_actions < 2:
             raise RuntimeError(f"expected at least two legal decision actions, got {num_actions}")
@@ -1618,10 +1696,29 @@ class FSDPEngineWithLMHead(FSDPEngine):
             },
         )
 
-    def forward_step(self, micro_batch: TensorDict, loss_function, forward_only):
+    def forward_step(self, micro_batch: TensorDict, loss_function, forward_only, restoration_chunk=None):
         device_name = get_device_name()
-        # actually, we should avoid assigning like this...
-        micro_batch = micro_batch.to(get_device_id())
+        with replay_timer("replay_prepare"):
+            micro_batch = micro_batch.to(get_device_id())
+            restoration = None
+            if "restoration_turn_contexts" in micro_batch:
+                from .restoration_replay import prepare_restoration_replay
+
+                if self.use_ulysses_sp or "alfworld_turn_contexts" in micro_batch:
+                    raise ValueError("Restoration replay requires independent rows and sequence parallel size 1")
+                restoration = prepare_restoration_replay(micro_batch, restoration_chunk)
+                micro_batch["restoration_logit_rows"] = restoration.rows
+                if restoration_chunk is not None and "decision_branch_found" in micro_batch:
+                    # Matched turns are compacted: use response coordinates, not raw turn ordinals.
+                    found = micro_batch["decision_branch_found"]
+                    positions = micro_batch["decision_branch_response_index"]
+                    rows = restoration.rows.gather(1, positions.flatten(1)).view_as(found)
+                    here = found & rows.ge(0)
+                    members = here.flatten(2).any(-1)
+                    if not torch.equal(here, found & members[..., None, None]):
+                        raise ValueError("A matched action turn was split across replay buckets")
+                    micro_batch["restoration_turn_counts"] = found.flatten(2).any(-1).sum(-1)
+                    micro_batch["decision_branch_found"] = here
         replay_contexts = "alfworld_turn_contexts" in micro_batch
         if replay_contexts and tu.get_non_tensor_data(micro_batch, "turn_context_chunk_tokens", None):
             return self._forward_turn_context_chunks(micro_batch, loss_function, forward_only)
@@ -1632,38 +1729,68 @@ class FSDPEngineWithLMHead(FSDPEngine):
             if self.use_ulysses_sp:
                 raise ValueError("ALFWorld turn-context replay requires sequence parallel size 1")
             forward_batch, replay_source, replay_target = expand_turn_contexts(micro_batch)
-        model_inputs, output_args = self.prepare_model_inputs(micro_batch=forward_batch)
+        if restoration is not None:
+            model_inputs = restoration.model_inputs
+        else:
+            model_inputs, output_args = self.prepare_model_inputs(micro_batch=forward_batch)
 
         with torch.autocast(device_type=device_name, dtype=torch.bfloat16):
-            raw_output = self.module(
-                **model_inputs,
-                use_cache=False,
-            )  # prevent model thinks we are generating
+            with replay_timer("model_forward"):
+                raw_output = self.module(
+                    **model_inputs,
+                    use_cache=False,
+                )  # prevent model thinks we are generating
 
-            model_output = self.prepare_model_outputs(
-                output=raw_output, output_args=output_args, micro_batch=forward_batch, logits_processor_func=loss_function
-            )
+            if restoration is not None:
+                with replay_timer("log_prob_entropy"):
+                    logits = raw_output.logits.squeeze(0)
+                    if logits.ndim != 2 or logits.size(0) != restoration.labels.numel():
+                        raise ValueError("Expected one compact Qwen3.5 prediction per generated token")
+                    logits = logits / restoration.temperature[:, None].clamp(min=1e-8).to(logits.dtype)
+                    decision_logits = logits.unsqueeze(0)
+                    logp = logprobs_from_logits(logits=logits, labels=restoration.labels, inplace_backward=False)
+                    model_output = {"log_probs": restoration.restore(logp, micro_batch)}
+                    if tu.get_non_tensor_data(micro_batch, "calculate_entropy", False):
+                        if self.engine_config.entropy_checkpointing and not forward_only:
+                            entropy = torch.utils.checkpoint.checkpoint(
+                                verl_F.entropy_from_logits, logits, use_reentrant=False
+                            )
+                        else:
+                            entropy = verl_F.entropy_from_logits(logits)
+                        model_output["entropy"] = restoration.restore(entropy, micro_batch)
+            else:
+                model_output = self.prepare_model_outputs(
+                    output=raw_output, output_args=output_args, micro_batch=forward_batch,
+                    logits_processor_func=loss_function,
+                )
+                decision_logits = getattr(raw_output, "logits", None)
             if replay_contexts:
                 model_output = restore_trajectory_outputs(model_output, micro_batch, replay_source, replay_target)
             if "decision_action_token_ids" in micro_batch:
                 raw_action_entropy, normalized_action_entropy = self._compute_decision_action_entropies(
                     micro_batch,
                     model_output["log_probs"],
+                    decision_logits,
                 )
                 model_output["decision_action_sequence_entropy"] = raw_action_entropy
                 model_output["decision_action_normalized_entropy"] = normalized_action_entropy
-            if "decision_branch_candidate_token_ids" in micro_batch:
-                branch_entropy, normalized_branch_entropy, branch_legal_mass = self._compute_decision_branch_entropies(
-                    micro_batch, raw_output.logits, model_output["log_probs"]
-                )
+            elif "decision_branch_candidate_token_ids" in micro_batch:
+                with replay_timer("branch_entropy"):
+                    branch_entropy, normalized_branch_entropy, branch_legal_mass, selected = (
+                        self._compute_decision_branch_entropies(micro_batch, decision_logits, model_output["log_probs"])
+                    )
+                model_output["decision_branch_selected"] = selected
                 model_output["decision_branch_entropy"] = branch_entropy
                 model_output["decision_branch_entropy_normalized"] = normalized_branch_entropy
                 model_output["decision_branch_legal_mass"] = branch_legal_mass
 
+            if restoration_chunk is not None:
+                return None, {"model_output": model_output}
             if loss_function is not None:
-                loss, metrics = loss_function(
-                    model_output=model_output, data=micro_batch, dp_group=self.get_data_parallel_group()
-                )
+                with replay_timer("loss"):
+                    loss, metrics = loss_function(
+                        model_output=model_output, data=micro_batch, dp_group=self.get_data_parallel_group()
+                    )
             else:
                 assert forward_only, "forward_only must be True when loss_function is None"
                 loss = torch.tensor(1.0, device=device_name)

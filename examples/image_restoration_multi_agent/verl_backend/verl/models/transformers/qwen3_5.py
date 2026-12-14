@@ -184,12 +184,18 @@ def forward_with_normal_backend(
     labels: Optional[torch.LongTensor] = None,
     temperature: float = 1.0,
     logits_to_keep: int | torch.Tensor = 0,
+    restoration_prediction_indices: Optional[torch.Tensor] = None,
     **kwargs,
 ) -> "Qwen3_5CausalLMOutputForPPO":
     outputs = self.model(input_ids, **kwargs)
     hidden_states = outputs[0]
-    slice_indices = slice(-logits_to_keep, None) if isinstance(logits_to_keep, int) else logits_to_keep
-    logits = self.lm_head(hidden_states[:, slice_indices, :])
+    if restoration_prediction_indices is not None:
+        # Project only newly generated tokens, not repeated prefixes or right padding.
+        rows, columns = restoration_prediction_indices.unbind(0)
+        logits = self.lm_head(hidden_states[rows, columns]).unsqueeze(0)
+    else:
+        slice_indices = slice(-logits_to_keep, None) if isinstance(logits_to_keep, int) else logits_to_keep
+        logits = self.lm_head(hidden_states[:, slice_indices, :])
     return Qwen3_5CausalLMOutputForPPO(
         logits=logits,
         hidden_states=outputs.hidden_states,

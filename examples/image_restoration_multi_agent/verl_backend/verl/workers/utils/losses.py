@@ -125,7 +125,10 @@ def ppo_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None)
     if branch_entropy_enabled:
         if "decision_branch_found" not in data:
             raise ValueError("decision_branch_found is required when decision_point_branch_entropy_coeff is positive")
-        fields.append("decision_branch_found")
+        # Only the winning trie contributes, including to the per-trajectory denominator.
+        branch_found = model_output.get("decision_branch_selected")
+        if branch_found is None:
+            raise ValueError("selected branch mask is required for decision branch entropy")
         batch_num_branch_trajectories = tu.get_non_tensor_data(
             data=data, key="batch_num_branch_trajectories", default=None
         )
@@ -133,11 +136,17 @@ def ppo_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None)
             raise ValueError("batch_num_branch_trajectories is required for decision branch entropy")
         if any(value is None for value in (decision_branch_entropy, decision_branch_normalized_entropy, decision_branch_legal_mass)):
             raise ValueError("current-policy branch entropy outputs are required when branch entropy is enabled")
+    # Streaming uses the original response mask and full trajectory denominators.
+    full_turn_counts = data.get("restoration_turn_counts", None)
+    replay_rows = data.get("restoration_active_rows", None)
     data = data.select(*fields).to_padded_tensor()
 
     response_mask = data["response_mask"].to(bool)
     # compute policy loss
     old_log_prob = data["old_log_probs"]
+    if replay_rows is not None:
+        # No derivative outside this bucket. Use neutral ratios for intermediate metrics.
+        log_prob = torch.where(replay_rows, log_prob, old_log_prob.detach().to(log_prob.dtype))
     advantages = data["advantages"]
     rollout_is_weights = data.get("rollout_is_weights", None)
 
@@ -191,18 +200,32 @@ def ppo_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None)
         )
 
     if branch_entropy_enabled:
-        branch_found = data["decision_branch_found"].to(torch.bool)
-        trajectory_node_counts = branch_found.sum(dim=(1, 2))
+        turn_node_counts = branch_found.sum(dim=-1)
+        trajectory_node_counts = turn_node_counts.sum(dim=-1)
         valid_branch_trajectories = trajectory_node_counts > 0
-        per_trajectory = (decision_branch_normalized_entropy * branch_found).sum(dim=(1, 2)) / trajectory_node_counts.clamp(min=1)
-        normalized_branch_entropy = per_trajectory[valid_branch_trajectories].sum() / max(batch_num_branch_trajectories, 1)
+        # A missing branch contributes zero, never an extra reward or penalty. In trajectory-mean
+        # mode all terms share the PPO minibatch denominator, including across ranks/microbatches.
+        denominator = batch_num_branch_trajectories
+        if loss_agg_mode == "seq-mean-token-mean" and config.global_batch_info["global_batch_size"] is not None:
+            denominator = config.global_batch_info["global_batch_size"]
+        # Each matched turn gets one vote, regardless of how many trie forks its tool name contains.
+        per_turn = (decision_branch_normalized_entropy * branch_found).sum(dim=-1) / turn_node_counts.clamp(min=1)
+        valid_turn_counts = full_turn_counts if full_turn_counts is not None else (turn_node_counts > 0).sum(dim=-1)
+        per_trajectory = per_turn.sum(dim=-1) / valid_turn_counts.clamp(min=1)
+        normalized_branch_entropy = per_trajectory[valid_branch_trajectories].sum() / max(denominator, 1)
         normalized_branch_entropy = normalized_branch_entropy * config.global_batch_info["dp_size"]
         policy_loss -= branch_entropy_coeff * normalized_branch_entropy
         metrics["actor/decision_point_branch_entropy_normalized"] = Metric(
             value=normalized_branch_entropy, aggregation=metric_aggregation
         )
+        metrics["actor/decision_branch_entropy_nodes_per_trajectory"] = Metric(
+            value=trajectory_node_counts.float().mean(), aggregation=AggregationType.MEAN
+        )
+        # Report conditional mass over matched trajectories, not a SUM of microbatch means.
+        trajectory_mass = (decision_branch_legal_mass * branch_found).sum(dim=(1, 2))
+        trajectory_mass = trajectory_mass / trajectory_node_counts.clamp(min=1)
         metrics["actor/decision_point_branch_legal_mass"] = Metric(
-            value=(decision_branch_legal_mass * branch_found).sum() / branch_found.sum().clamp(min=1),
+            value=trajectory_mass.sum() * config.global_batch_info["dp_size"] / max(batch_num_branch_trajectories, 1),
             aggregation=metric_aggregation,
         )
 

@@ -56,12 +56,9 @@ from verl.trainer.ppo.metric_utils import (
 from verl.trainer.ppo.restoration_action_entropy import (
     ALL_TURN_RESTORATION_ACTIONS,
     FIRST_TURN_RESTORATION_ACTIONS,
-    find_first_restoration_action,
-    find_restoration_decision_in_assistant_turn,
     locate_restoration_action_branches,
     tokenize_action_surfaces,
 )
-from verl.trainer.ppo.restoration_action_text import inspect_restoration_turn
 from verl.trainer.ppo.reward import extract_reward
 from verl.trainer.ppo.utils import (
     Role,
@@ -79,6 +76,7 @@ from verl.utils.debug import marked_timer
 from verl.utils.import_utils import load_class_from_fqn
 from verl.utils.metric import reduce_metrics
 from verl.utils.py_functional import rename_dict
+from verl.utils.restoration_profile import replay_metrics
 
 
 def compute_rollout_metrics(batch: DataProto) -> dict[str, Any]:
@@ -1507,6 +1505,7 @@ class RayPPOTrainer:
         # step 5: rebuild a tensordict and convert to dataproto
         ref_log_prob = tu.get_tensordict({"ref_log_prob": log_probs.float()})
         ref_log_prob = DataProto.from_tensordict(ref_log_prob)
+        ref_log_prob.meta_info["replay_metrics"] = replay_metrics(output, "ref")
 
         return ref_log_prob
 
@@ -1536,230 +1535,156 @@ class RayPPOTrainer:
         else:
             old_log_prob = tu.get_tensordict({"old_log_probs": log_probs.float(), "entropys": entropy.float()})
         old_log_prob = DataProto.from_tensordict(old_log_prob)
+        old_log_prob.meta_info["replay_metrics"] = replay_metrics(output, "old_log_prob")
         return old_log_prob, old_log_prob_mfu
 
     def _compute_decision_action_metadata(self, batch: DataProto) -> tuple[dict[str, torch.Tensor], float]:
-        """Build differentiable action-string scoring metadata at the first thinking decision."""
-
-        responses = batch.batch["responses"]  # (bsz, response_len)
-        bsz, response_len = responses.shape
-        mask = torch.zeros(bsz, response_len, dtype=torch.float32, device=responses.device)
-        sequence_indices = torch.zeros(bsz, dtype=torch.long, device=responses.device)
-        found = torch.zeros(bsz, dtype=torch.bool, device=responses.device)
-        found_count = 0
-        prompt_width = batch.batch["prompts"].shape[1]
-        attention_mask = batch.batch["attention_mask"]
-        tokenized_actions_by_sample: list[list[list[int]]] = []
-
-        for i in range(bsz):
-            prompt_length = int(attention_mask[i, :prompt_width].sum().item())
-            actual_len = int(attention_mask[i, prompt_width:].sum().item())
-            sequence_indices[i] = prompt_length
-            default_action_tokens = tokenize_action_surfaces(self.tokenizer, leading_text=" ")
-            if actual_len == 0:
-                tokenized_actions_by_sample.append(default_action_tokens)
-                continue
-            ids_trimmed = responses[i, :actual_len].tolist()
-
-            # Decode response (thinking starts at pos 0; <think> tag is in the prompt)
-            response_text = self.tokenizer.decode(ids_trimmed, skip_special_tokens=False)
-
-            # Thinking region ends at </think>
-            think_end = response_text.find("</think>")
-            if think_end == -1:
-                tokenized_actions_by_sample.append(default_action_tokens)
-                continue
-            thinking_text = response_text[:think_end]
-
-            best = find_first_restoration_action(thinking_text)
-            if best is None:
-                tokenized_actions_by_sample.append(default_action_tokens)
-                continue
-
-            # Map character position to token position in the response
-            action_char_start = best[0]
-
-            # Get token offsets for the full response
-            enc = self.tokenizer(response_text, return_offsets_mapping=True, add_special_tokens=False)
-            offsets = enc["offset_mapping"]
-
-            decision_token_index = None
-            candidate_leading_text = ""
-            for j, (char_s, char_e) in enumerate(offsets):
-                if j >= actual_len:
-                    break
-                if char_s <= action_char_start < char_e or char_s == action_char_start:
-                    decision_token_index = j
-                    candidate_leading_text = response_text[char_s:action_char_start]
-                    break
-
-            if decision_token_index is None:
-                tokenized_actions_by_sample.append(default_action_tokens)
-                continue
-
-            mask[i, decision_token_index] = 1.0
-            sequence_indices[i] = prompt_length + decision_token_index
-            found[i] = True
-            found_count += 1
-            tokenized_actions_by_sample.append(
-                tokenize_action_surfaces(self.tokenizer, leading_text=candidate_leading_text)
-            )
-
-        num_actions = len(FIRST_TURN_RESTORATION_ACTIONS)
-        max_action_tokens = max(
-            len(token_ids) for sample_actions in tokenized_actions_by_sample for token_ids in sample_actions
-        )
-        action_token_ids = torch.zeros(
-            bsz,
-            num_actions,
-            max_action_tokens,
-            dtype=responses.dtype,
-            device=responses.device,
-        )
-        action_token_mask = torch.zeros_like(action_token_ids, dtype=torch.bool)
-        for sample_index, sample_actions in enumerate(tokenized_actions_by_sample):
-            if len(sample_actions) != num_actions:
-                raise RuntimeError(f"expected {num_actions} decision actions, got {len(sample_actions)}")
-            for action_index, token_ids in enumerate(sample_actions):
-                token_count = len(token_ids)
-                action_token_ids[sample_index, action_index, :token_count] = torch.tensor(
-                    token_ids,
-                    dtype=responses.dtype,
-                    device=responses.device,
-                )
-                action_token_mask[sample_index, action_index, :token_count] = True
-
-        found_rate = found_count / max(bsz, 1)
-        return {
-            "decision_point_mask": mask,
-            "decision_point_sequence_index": sequence_indices,
-            "decision_action_token_ids": action_token_ids,
-            "decision_action_token_mask": action_token_mask,
-            "decision_action_found": found,
-        }, found_rate
+        """Optional complete-string loss: only the first assistant turn is eligible."""
+        data, _ = RayPPOTrainer._compute_decision_branch_entropy_metadata(self, batch, full_actions=True)
+        return data, float(data["decision_action_found"].sum().item()) / max(len(data["decision_action_found"]), 1)
 
     def _compute_decision_branch_entropy_metadata(
-        self,
-        batch: DataProto,
+        self, batch: DataProto, *, full_actions: bool = False
     ) -> tuple[dict[str, torch.Tensor], dict[str, float]]:
-        """Align sampled legal-action trie branches for every restoration turn."""
-
+        """Pack [sample, turn, mention, node, legal token] without choosing a mention on CPU."""
         responses = batch.batch["responses"]
-        response_masks = batch.batch["response_mask"]
+        response_masks = batch.batch.get("response_mask")
+        if response_masks is None and not full_actions:
+            raise ValueError("multi-turn branch entropy requires response_mask")
         attention_mask = batch.batch["attention_mask"]
         prompts = batch.batch["prompts"]
         prompt_width = prompts.shape[1]
-        bsz, _ = responses.shape
-
-        sample_turns: list[list[list[dict[str, object]]]] = []
-        expected_turn_count = 0
-        written_turn_count = 0
-        matched_turn_count = 0
-        branch_node_count = 0
+        bsz = responses.shape[0]
+        # Eligibility is a pre-action observation. Neither the text nor the number
+        # of previous model turns tells us whether a restoration actually succeeded.
+        stop_flags = getattr(batch, "non_tensor_batch", {}).get("restoration_stop_allowed")
+        if stop_flags is not None and len(stop_flags) != bsz:
+            raise ValueError("restoration_stop_allowed must have one entry per trajectory")
+        # Each tuple holds the response offset and aligned sites of a single generated turn.
+        samples = []
+        expected = written = matched = failed_mentions = 0
         status_counts: dict[str, int] = {}
-        valid_trajectory_count = 0
-
-        for sample_index in range(bsz):
-            prompt_len = int(attention_mask[sample_index, :prompt_width].sum().item())
-            prompt_ids = prompts[sample_index, -prompt_len:].detach().cpu().tolist() if prompt_len else []
-            actual_len = int(attention_mask[sample_index, prompt_width:].sum().item())
-            response_ids = responses[sample_index, :actual_len].detach().cpu().tolist()
-            response_mask = response_masks[sample_index, :actual_len].detach().cpu().tolist()
-
-            generated_spans: list[tuple[int, int]] = []
-            span_start = None
-            for token_index, is_model_token in enumerate(response_mask):
-                if int(is_model_token) == 1 and span_start is None:
-                    span_start = token_index
-                elif int(is_model_token) != 1 and span_start is not None:
-                    generated_spans.append((span_start, token_index))
-                    span_start = None
-            if span_start is not None:
-                generated_spans.append((span_start, actual_len))
-
-            expected_turn_count += len(generated_spans)
-            turns: list[list[dict[str, object]]] = []
-            for turn_start, turn_end in generated_spans:
-                turn_ids = response_ids[turn_start:turn_end]
-                text = self.tokenizer.decode(turn_ids, skip_special_tokens=False, clean_up_tokenization_spaces=False)
-                decision = inspect_restoration_turn(text, ALL_TURN_RESTORATION_ACTIONS)
-                if decision.span is None:
-                    status_counts[decision.status] = status_counts.get(decision.status, 0) + 1
+        for i in range(bsz):
+            prompt_len = int(attention_mask[i, :prompt_width].sum().item())
+            prompt_ids = prompts[i, -prompt_len:].tolist() if prompt_len else []
+            length = int(attention_mask[i, prompt_width:].sum().item())
+            ids = responses[i, :length].tolist()
+            mask = response_masks[i, :length].tolist() if response_masks is not None else [1] * length
+            turns = []
+            allowed = None if stop_flags is None else stop_flags[i]
+            if allowed is not None and not isinstance(allowed, (list, tuple, np.ndarray)):
+                raise ValueError("restoration_stop_allowed must contain a sequence of booleans per trajectory")
+            turn_index = 0
+            start = None
+            for end, generated in enumerate([*mask, 0]):
+                if generated:
+                    if start is None:
+                        start = end
                     continue
-                written_turn_count += 1
+                if start is None:
+                    continue
+                # Legacy batches had stop in every branch schema. The optional
+                # full-string objective has always been first-turn, non-stop only.
+                include_stop = True
+                if allowed is not None:
+                    if turn_index >= len(allowed) or not isinstance(allowed[turn_index], (bool, np.bool_)):
+                        raise ValueError(f"Missing/invalid stop eligibility at sample {i}, turn {turn_index}")
+                    include_stop = bool(allowed[turn_index])
+                turn_index += 1  # Unmatched and invalid calls consume a flag as well.
+                actions = (
+                    ALL_TURN_RESTORATION_ACTIONS if include_stop and not full_actions else FIRST_TURN_RESTORATION_ACTIONS
+                )
                 alignment = locate_restoration_action_branches(
                     self.tokenizer,
-                    context_ids=[*prompt_ids, *response_ids[:turn_start]],
-                    assistant_turn_ids=turn_ids,
-                    legal_actions=ALL_TURN_RESTORATION_ACTIONS,
+                    context_ids=prompt_ids if not start else ids[:start],
+                    assistant_turn_ids=ids[start:end],
+                    legal_actions=actions,
                 )
-                status = str(alignment.get("status", "unknown"))
+                expected += 1
+                written += int(alignment["written"])
+                failed_mentions += int(alignment.get("failed_mentions", 0))
+                status = str(alignment["status"])
                 status_counts[status] = status_counts.get(status, 0) + 1
-                nodes = alignment.get("nodes", [])
-                if status != "matched" or not nodes:
-                    continue
-                turn_nodes: list[dict[str, object]] = []
-                for node in nodes:
-                    position = int(node["position"])
-                    token_ids = [int(token_id) for token_id in node["token_ids"]]
-                    if position < 0 or position >= len(turn_ids) or len(token_ids) < 2:
-                        turn_nodes = []
-                        break
-                    turn_nodes.append({
-                        "response_index": turn_start + position,
-                        "token_ids": token_ids,
-                    })
-                if turn_nodes:
-                    turns.append(turn_nodes)
-                    matched_turn_count += 1
-                    branch_node_count += len(turn_nodes)
+                if alignment["sites"]:
+                    turns.append((start, alignment["sites"]))
+                    matched += 1
+                if full_actions:
+                    break
+                start = None
+            if allowed is not None and not full_actions and turn_index != len(allowed):
+                raise ValueError(f"Stop eligibility count disagrees with response_mask at sample {i}")
+            samples.append(turns)
 
-            if turns:
-                valid_trajectory_count += 1
-            sample_turns.append(turns)
+        all_turns = [sites for turns in samples for _, sites in turns]
+        all_sites = [site for sites in all_turns for site in sites]
+        max_turns = max(1, max(map(len, samples), default=0))
+        max_mentions = max(map(len, all_turns), default=1)
+        max_nodes = max((len(site["nodes"]) for site in all_sites), default=1)
+        max_tokens = max((len(n["token_ids"]) for site in all_sites for n in site["nodes"]), default=2)
+        shape = (bsz, max_turns, max_mentions, max_nodes)
+        indices = responses.new_zeros(shape, dtype=torch.long)
+        token_ids = responses.new_zeros((*shape, max_tokens))
+        token_mask = torch.zeros_like(token_ids, dtype=torch.bool)
+        if full_actions:
+            # Unmatched rows still need a valid dummy forward on a distributed rank.
+            actions = FIRST_TURN_RESTORATION_ACTIONS
+            defaults = tokenize_action_surfaces(self.tokenizer, leading_text=" ")
+            longest = max((len(path) for s in all_sites for path in s["paths"].values()), default=0)
+            width = max(max(map(len, defaults)), longest)
+            paths = responses.new_zeros((bsz, max_mentions, len(actions), width))
+            path_mask = torch.zeros_like(paths, dtype=torch.bool)
+            prefixes = attention_mask[:, :prompt_width].long().sum(-1, keepdim=True).expand(-1, max_mentions).clone()
 
-        max_turns = max((len(turns) for turns in sample_turns), default=0)
-        max_turns = max(max_turns, 1)
-        max_nodes = max((len(turn) for turns in sample_turns for turn in turns), default=0)
-        max_nodes = max(max_nodes, 1)
-        max_candidates = max(
-            (len(node["token_ids"]) for turns in sample_turns for turn in turns for node in turn),
-            default=2,
-        )
-        response_indices = torch.zeros(bsz, max_turns, max_nodes, dtype=torch.long, device=responses.device)
-        candidate_token_ids = torch.zeros(
-            bsz, max_turns, max_nodes, max_candidates, dtype=responses.dtype, device=responses.device
-        )
-        candidate_mask = torch.zeros_like(candidate_token_ids, dtype=torch.bool)
-        found = torch.zeros(bsz, max_turns, max_nodes, dtype=torch.bool, device=responses.device)
-        for sample_index, turns in enumerate(sample_turns):
-            for turn_index, nodes in enumerate(turns):
-                for node_index, node in enumerate(nodes):
-                    ids = node["token_ids"]
-                    response_indices[sample_index, turn_index, node_index] = int(node["response_index"])
-                    candidate_token_ids[sample_index, turn_index, node_index, :len(ids)] = torch.tensor(
-                        ids, dtype=responses.dtype, device=responses.device
-                    )
-                    candidate_mask[sample_index, turn_index, node_index, :len(ids)] = True
-                    found[sample_index, turn_index, node_index] = True
+        for i, turns in enumerate(samples):
+            for t, (start, sites) in enumerate(turns):
+                for m, site in enumerate(sites):
+                    for n, node in enumerate(site["nodes"]):
+                        ids = node["token_ids"]
+                        indices[i, t, m, n] = start + node["position"]
+                        token_ids[i, t, m, n, : len(ids)] = responses.new_tensor(ids)
+                        token_mask[i, t, m, n, : len(ids)] = True
+            if full_actions:
+                first_sites = turns[0][1] if turns else []
+                for m, site in enumerate(first_sites or [None]):
+                    if site is not None:
+                        prefixes[i, m] += turns[0][0] + site["pivot"]
+                    for a, name in enumerate(actions):
+                        path = defaults[a] if site is None else site["paths"][name]
+                        paths[i, m, a, : len(path)] = responses.new_tensor(path)
+                        path_mask[i, m, a, : len(path)] = True
 
+        found = token_mask.any(-1)
+        data = {
+            "decision_branch_response_index": indices,
+            "decision_branch_candidate_token_ids": token_ids,
+            "decision_branch_candidate_mask": token_mask,
+            "decision_branch_found": found,
+        }
+        if full_actions:
+            valid = found.flatten(1).any(-1)
+            data.update(
+                {
+                    "decision_point_mask": valid[:, None].float(),  # One eligible decision per matched sample.
+                    "decision_point_sequence_index": prefixes,
+                    "decision_action_token_ids": paths,
+                    "decision_action_token_mask": path_mask,
+                    "decision_action_found": valid,
+                }
+            )
         metrics = {
-            "actor/decision_branch_entropy_total_turns": float(expected_turn_count),
-            "actor/decision_branch_entropy_written_turns": float(written_turn_count),
-            "actor/decision_branch_entropy_matched_turns": float(matched_turn_count),
-            "actor/decision_branch_entropy_written_turn_rate": written_turn_count / max(expected_turn_count, 1),
-            "actor/decision_branch_entropy_matched_given_written_rate": matched_turn_count / max(written_turn_count, 1),
-            "actor/decision_branch_entropy_matched_turn_rate": matched_turn_count / max(expected_turn_count, 1),
-            "actor/decision_branch_entropy_nodes_per_trajectory": branch_node_count / max(bsz, 1),
+            "actor/decision_branch_entropy_total_turns": float(expected),
+            "actor/decision_branch_entropy_written_turns": float(written),
+            "actor/decision_branch_entropy_matched_turns": float(matched),
+            "actor/decision_branch_entropy_written_turn_rate": written / max(expected, 1),
+            "actor/decision_branch_entropy_matched_given_written_rate": matched / max(written, 1),
+            "actor/decision_branch_entropy_matched_turn_rate": matched / max(expected, 1),
+            "actor/decision_branch_entropy_aligned_mentions": float(len(all_sites)),
+            "actor/decision_branch_entropy_failed_mentions": float(failed_mentions),
+            "actor/decision_branch_entropy_multi_mention_turns": float(sum(len(s) > 1 for s in all_turns)),
         }
         for status, count in status_counts.items():
             metrics[f"actor/decision_branch_entropy_status/{status}"] = float(count)
-        return {
-            "decision_branch_response_index": response_indices,
-            "decision_branch_candidate_token_ids": candidate_token_ids,
-            "decision_branch_candidate_mask": candidate_mask,
-            "decision_branch_found": found,
-        }, metrics
+        return data, metrics
 
     def _get_branch_entropy_coeff(self) -> float:
         """Return the fixed trie-branch entropy coefficient from actor config."""
@@ -1808,11 +1733,14 @@ class RayPPOTrainer:
             compute_loss=True,
         )
         actor_output = self.actor_rollout_wg.update_actor(batch_td)
+        replay = replay_metrics(actor_output, "update_actor")
         actor_output = tu.get(actor_output, "metrics")
         actor_output = rename_dict(actor_output, "actor/")
         # modify key name
         actor_output["perf/mfu/actor"] = actor_output.pop("actor/mfu")
-        actor_output = DataProto.from_single_dict(data={}, meta_info={"metrics": actor_output})
+        actor_output = DataProto.from_single_dict(
+            data={}, meta_info={"metrics": actor_output, "replay_metrics": replay}
+        )
 
         return actor_output
 
@@ -2042,6 +1970,7 @@ class RayPPOTrainer:
                                     "The enable_rollout_routing_replay option is only used in R3 mode; "
                                     "it should not be set when using R2 mode."
                                 )
+                            metrics.update(old_log_prob.meta_info.pop("replay_metrics", {}))
                             batch = batch.union(old_log_prob)
                             if "rollout_log_probs" in batch.batch.keys():
                                 # TODO: we may want to add diff of probs too.
@@ -2055,6 +1984,7 @@ class RayPPOTrainer:
                         # compute reference log_prob
                         with marked_timer(str(Role.RefPolicy), timing_raw, color="olive"):
                             ref_log_prob = self._compute_ref_log_prob(batch)
+                            metrics.update(ref_log_prob.meta_info.pop("replay_metrics", {}))
                             batch = batch.union(ref_log_prob)
 
                     # compute values
@@ -2149,7 +2079,7 @@ class RayPPOTrainer:
                         batch.meta_info["decision_point_branch_entropy_coeff"] = branch_entropy_coeff
                         metrics["actor/decision_point_branch_entropy_coeff"] = branch_entropy_coeff
 
-                        # Build full legal-action branches at the first thinking decision point.
+                        # Prepare all first-turn mentions; the Actor selects by raw root entropy.
                         if self.config.actor_rollout_ref.actor.decision_point_entropy_coeff > 0.0:
                             decision_metadata, _dp_found_rate = self._compute_decision_action_metadata(batch)
                             batch.batch.update(decision_metadata)
@@ -2157,7 +2087,10 @@ class RayPPOTrainer:
 
                         # Build sampled-path trie branch nodes for the restoration action entropy term.
                         if branch_entropy_coeff > 0.0:
-                            decision_metadata, decision_metrics = self._compute_decision_branch_entropy_metadata(batch)
+                            with marked_timer("branch_metadata", timing_raw, color="blue"):
+                                decision_metadata, decision_metrics = self._compute_decision_branch_entropy_metadata(
+                                    batch
+                                )
                             batch.batch.update(decision_metadata)
                             metrics.update(decision_metrics)
 
@@ -2193,6 +2126,7 @@ class RayPPOTrainer:
 
                         actor_output_metrics = reduce_metrics(actor_output.meta_info["metrics"])
                         metrics.update(actor_output_metrics)
+                        metrics.update(actor_output.meta_info.get("replay_metrics", {}))
 
                     # Log rollout generations if enabled
                     rollout_data_dir = self.config.trainer.get("rollout_data_dir", None)

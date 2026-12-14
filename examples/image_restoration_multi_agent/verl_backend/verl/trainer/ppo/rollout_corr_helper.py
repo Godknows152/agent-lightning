@@ -1098,6 +1098,36 @@ def compute_rollout_corr_metrics_from_logprobs(
     return metrics_with_prefix
 
 
+def _validate_restoration_rollout(batch: DataProto) -> None:
+    """Reject malformed trajectories before reusing behavior logprobs as the PPO denominator."""
+    data = batch.batch
+    probs, mask, ids = data["rollout_log_probs"], data["response_mask"], data["responses"]
+    if probs.ndim != 2 or probs.shape != mask.shape or probs.shape != ids.shape or not probs.is_floating_point():
+        raise ValueError("Restoration logprobs must be a floating tensor aligned with responses and mask")
+    if not torch.isfinite(probs).all() or (probs > 0).any():
+        raise ValueError("Restoration rollout logprobs must be finite and nonpositive")
+    if (probs[mask == 0] != 0).any():
+        raise ValueError("Restoration tool observations and padding must have zero logprob placeholders")
+    generated = torch.zeros_like(mask, dtype=torch.bool)
+    contexts = batch.non_tensor_batch["restoration_turn_contexts"]
+    if len(contexts) != ids.size(0):
+        raise ValueError("Missing restoration trajectories for rollout logprobs")
+    for row, turns in enumerate(contexts):
+        end = 0
+        for turn in turns:
+            start, count = turn["response_offset"], turn["response_length"]
+            if start < end or count <= 0 or start + count > ids.size(1):
+                raise ValueError("Invalid restoration logprob turn boundaries")
+            end = start + count
+            if not torch.equal(ids[row, start:end], turn["input_ids"][-count:]):
+                raise ValueError("Restoration logprob positions differ from sampled token IDs")
+            generated[row, start:end] = True
+    if not generated.any(dim=1).all() or not torch.equal(mask, generated):
+        raise ValueError("Restoration logprob mask must cover generated tokens only")
+    if (generated & ~data["attention_mask"][:, -ids.size(1) :].bool()).any():
+        raise ValueError("Restoration rollout logprob covers padding")
+
+
 def apply_bypass_mode(
     batch: DataProto,
     rollout_corr_config: Optional[RolloutCorrectionConfig] = None,
@@ -1125,6 +1155,9 @@ def apply_bypass_mode(
             "bypass_mode=True requires rollout_log_probs in batch. "
             "Ensure rollout worker is configured to calculate_log_probs=true."
         )
+
+    if "restoration_turn_contexts" in batch.non_tensor_batch:
+        _validate_restoration_rollout(batch)
 
     # Use rollout log probs as old log probs (zero-cost substitution)
     batch.batch["old_log_probs"] = batch.batch["rollout_log_probs"]
