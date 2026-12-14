@@ -36,8 +36,7 @@ from verl.experimental.agent_loop.tool_parser import FunctionCall, ToolParser
 from verl.experimental.agent_loop.utils import build_gpt_oss_tool_response_text
 from verl.tools.schemas import OpenAIFunctionToolSchema, ToolResponse
 from verl.tools.utils.tool_registry import initialize_tools_from_config
-from verl.trainer.ppo.restoration_action_entropy import ALL_TURN_RESTORATION_ACTIONS
-from verl.trainer.ppo.restoration_action_text import inspect_parsed_action, thinking_bounds
+from verl.trainer.ppo.restoration_action_text import thinking_bounds
 from verl.utils.profiler import simple_timer
 from verl.utils.rollout_trace import rollout_trace_op
 from verl.workers.rollout.replica import TokenOutput
@@ -84,6 +83,7 @@ class AgentData:
         self.response_logprobs: list[float] = []
         self.turn_scores: list[float] = []
         self.tool_rewards: list[float] = []
+        self.suffix_penalized_turns: list[int] = []
         # IQA-only reward for successful image-restoration actions. This excludes
         # all non-image reward shaping.
         self.pure_image_restoration_rewards: list[float] = []
@@ -114,7 +114,6 @@ class ToolAgentLoop(AgentLoopBase):
     INVALID_TOOL_CALL_PENALTY = -10.0
     MALFORMED_TOOL_CALL_PENALTY = -10.0
     OUTPUT_FORMAT_PENALTY = -10.0
-    ACTION_POINT_NOT_FOUND_PENALTY = -5.0
     FORGED_ROLE_AFTER_TOOL_CALL_PENALTY = OUTPUT_FORMAT_PENALTY
     TOOL_CALL_START_TOKEN = "<tool_call>"
     TOOL_CALL_END_TOKEN = "</tool_call>"
@@ -125,6 +124,32 @@ class ToolAgentLoop(AgentLoopBase):
     # Per-occurrence penalty for choosing the same tool more than once in a trajectory.
     # E.g. scale=1.0 → using scunet 3 times costs -1.0*(3-1) = -2.0 total.
     TRAJECTORY_REPEAT_PENALTY_SCALE = 1.0
+    _balanced_rewards = False
+    _stop_min_successes: int | None = None
+    _BALANCED_FORMAT_COSTS = {
+        "generated_response_length_limit_reached": 5.0,
+        "malformed_tool_call_xml": 3.0,
+        "unclosed_think_block": 2.0,
+        "unclosed_or_missing_think_block": 2.0,
+        "forged_user_or_assistant_role_after_tool_call": 2.0,
+        "trailing_output_after_tool_call": 1.0,
+    }
+
+    def _configure_restoration_rewards(self) -> None:
+        """Opt in per restoration tool, without changing shared ALFWorld or legacy defaults."""
+        config = getattr(self.tools.get("restore_image"), "config", {})
+        # Only explicit opt-in changes legacy restoration schemas and stop handling.
+        self._stop_min_successes = (
+            max(1, int(config["prompt_min_stop_tool_calls"])) if "prompt_min_stop_tool_calls" in config else None
+        )
+        if config.get("reward_profile") == "balanced_v1":
+            self._balanced_rewards = True
+            self.NO_TOOL_CALL_PENALTY = -3.0
+            self.INVALID_TOOL_CALL_PENALTY = -3.0
+            self.MALFORMED_TOOL_CALL_PENALTY = -3.0
+            self.OUTPUT_FORMAT_PENALTY = -3.0
+            self.FORGED_ROLE_AFTER_TOOL_CALL_PENALTY = -2.0
+            self.TRAJECTORY_REPEAT_PENALTY_SCALE = 0.0
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -138,6 +163,7 @@ class ToolAgentLoop(AgentLoopBase):
         tool_config_path = self.rollout_config.multi_turn.tool_config_path
         tool_list = initialize_tools_from_config(tool_config_path) if tool_config_path else []
         self.tools = {tool.name: tool for tool in tool_list}
+        self._configure_restoration_rewards()
         self.tool_schemas = [tool.tool_schema.model_dump(exclude_unset=True, exclude_none=True) for tool in tool_list]
         self.tool_parser = ToolParser.get_tool_parser(self.rollout_config.multi_turn.format, self.tokenizer)
         self.tool_parser_name = self.rollout_config.multi_turn.format
@@ -277,52 +303,37 @@ class ToolAgentLoop(AgentLoopBase):
         details: dict[str, Any] | None = None,
         marks_invalid_tool: bool = False,
     ) -> None:
-        """Apply at most one format penalty to the current assistant turn."""
+        """Charge one root cause once. A suffix after a complete call is independent of its body."""
         penalized_turns = agent_data.extra_fields.setdefault("output_format_penalized_turns", [])
         turn = int(agent_data.assistant_turns)
+        penalty = self.OUTPUT_FORMAT_PENALTY
+        if self._balanced_rewards:
+            penalty = -self._BALANCED_FORMAT_COSTS[reason]
+            # Classify the body in severity order: budget, unparseable call, then thinking.
+            # Suffix handling already chooses forged role over generic continuation.
+            if reason in ("trailing_output_after_tool_call", "forged_user_or_assistant_role_after_tool_call"):
+                penalized_turns = agent_data.suffix_penalized_turns
         if turn in penalized_turns:
             return
         penalized_turns.append(turn)
-        agent_data.tool_rewards.append(self.OUTPUT_FORMAT_PENALTY)
+        agent_data.tool_rewards.append(penalty)
         agent_data.extra_fields["output_format_penalty"] = float(
             agent_data.extra_fields.get("output_format_penalty", 0.0)
-        ) + self.OUTPUT_FORMAT_PENALTY
+        ) + penalty
         agent_data.extra_fields["output_format_penalty_applied"] = True
         self._record_penalty(
             agent_data,
             reason=reason,
-            value=self.OUTPUT_FORMAT_PENALTY,
+            value=penalty,
             model_response=model_response or self.tokenizer.decode(agent_data.response_ids),
             details={"response_length": response_len, **(details or {})},
         )
         if marks_invalid_tool:
-            self._record_invalid_tool_call(
-                agent_data,
-                reason=reason,
-                penalty=self.OUTPUT_FORMAT_PENALTY,
-                response_len=response_len,
-            )
+            self._record_invalid_tool_call(agent_data, reason=reason, penalty=penalty, response_len=response_len)
 
     @staticmethod
     def _has_valid_think_block(response_text: str) -> bool:
         return thinking_bounds(response_text) is not None
-
-    def _apply_action_point_penalty(self, agent_data: AgentData, response_text: str, action: str) -> None:
-        """Penalize only a parsed canonical choice whose name is absent in the current thought."""
-        decision = inspect_parsed_action(response_text, action, ALL_TURN_RESTORATION_ACTIONS)
-        if decision.status != "action_not_found_in_thinking":
-            return
-        agent_data.tool_rewards.append(self.ACTION_POINT_NOT_FOUND_PENALTY)
-        agent_data.extra_fields["action_point_not_found_penalty"] = float(
-            agent_data.extra_fields.get("action_point_not_found_penalty", 0.0)
-        ) + self.ACTION_POINT_NOT_FOUND_PENALTY
-        self._record_penalty(
-            agent_data,
-            reason="action_not_found_in_thinking",
-            value=self.ACTION_POINT_NOT_FOUND_PENALTY,
-            model_response=response_text,
-            details={"action": action},
-        )
 
     def _classify_restoration_turn_without_parsed_tool(
         self,
@@ -335,14 +346,22 @@ class ToolAgentLoop(AgentLoopBase):
         response_len = len(agent_data.response_ids)
         response_text = self.tokenizer.decode(agent_data.response_ids)
         if int(agent_data.assistant_turns) in agent_data.extra_fields.get("output_format_penalized_turns", []):
+            # Mirror the already charged amount in diagnostics, without charging it again.
+            penalty = self.OUTPUT_FORMAT_PENALTY
+            if self._balanced_rewards and generated_budget_exhausted:
+                penalty = -self._BALANCED_FORMAT_COSTS["generated_response_length_limit_reached"]
             self._record_invalid_tool_call(
                 agent_data,
                 reason="output_format_violation",
-                penalty=self.OUTPUT_FORMAT_PENALTY,
+                penalty=penalty,
                 response_len=response_len,
             )
             return
-        if getattr(agent_data, "data_source", "") == "restoration" and not self._has_valid_think_block(response_text):
+        if (
+            not self._balanced_rewards
+            and getattr(agent_data, "data_source", "") == "restoration"
+            and not self._has_valid_think_block(response_text)
+        ):
             self._apply_output_format_penalty(
                 agent_data,
                 reason="unclosed_or_missing_think_block",
@@ -586,6 +605,13 @@ class ToolAgentLoop(AgentLoopBase):
             return "No historical restoration actions have been executed yet."
         return "Historical tool feedback: " + " ".join(entries)
 
+    def _restoration_stop_allowed(self, agent_data: AgentData) -> bool:
+        """Match the tool's pre-call state, not turn count or attempted calls."""
+        if self._stop_min_successes is None:
+            return True
+        completed = sum(action != "stop" for action in agent_data.successful_action_history)
+        return agent_data.assistant_turns > 0 and completed >= self._stop_min_successes
+
     def _build_current_restoration_decision_prompt(
         self, agent_data: AgentData
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -595,9 +621,11 @@ class ToolAgentLoop(AgentLoopBase):
 
         registry = prompt_config["registry"]
         expert_name = self._restoration_expert_name(agent_data)
-        step_index = len(getattr(agent_data, "current_prompt_history", []))
-        min_stop_tool_calls = int(prompt_config["min_stop_tool_calls"])
-        completed_restoration_actions = step_index
+        min_stop_tool_calls = self._stop_min_successes or int(prompt_config["min_stop_tool_calls"])
+        completed_restoration_actions = len(getattr(agent_data, "current_prompt_history", []))
+        include_stop = self._restoration_stop_allowed(agent_data)
+        if self._stop_min_successes is not None:
+            completed_restoration_actions = sum(action != "stop" for action in agent_data.successful_action_history)
         is_initial_turn = agent_data.assistant_turns == 0
 
         if is_initial_turn:
@@ -609,9 +637,16 @@ class ToolAgentLoop(AgentLoopBase):
                 {"role": "user", "content": self._current_image_user_content(user_prompt, include_image)},
             ]
         else:
-            stop_available = completed_restoration_actions >= min_stop_tool_calls
+            stop_available = include_stop and completed_restoration_actions >= min_stop_tool_calls
             user_prompt = prompt_config["build_state"](history_feedback=self._current_history_feedback_text(agent_data))
             if stop_available:
+                if self._stop_min_successes is not None:
+                    # Keep the sampled prefix unchanged. The original schema lacked stop;
+                    # explicitly extend its enum in this turn's user-state message.
+                    user_prompt += (
+                        "\n\nTool schema update: restore_image.action now accepts the additional enum value "
+                        '"stop" alongside the original restoration actions.'
+                    )
                 user_prompt += (
                     "\n\nThe stop action is now available. Use action stop only when further processing is unlikely "
                     "to improve the historical best image."
@@ -627,10 +662,7 @@ class ToolAgentLoop(AgentLoopBase):
                 {"role": "user", "content": self._current_image_user_content(user_prompt, include_image)},
             ]
 
-        # The complete schema is serialized with the one initial system prompt.
-        # Later turns append only user-state messages and reuse this schema from
-        # the existing token context instead of injecting another system block.
-        tool_schemas = [registry.build_tool_schema(include_stop=True)]
+        tool_schemas = [registry.build_tool_schema(include_stop=include_stop)]
         return messages, tool_schemas
 
     def _append_current_history_feedback(
@@ -825,9 +857,6 @@ class ToolAgentLoop(AgentLoopBase):
                     "no_tool_call_penalty": float(agent_data.extra_fields.get("no_tool_call_penalty", 0.0)),
                     "invalid_tool_call_penalty": float(agent_data.extra_fields.get("invalid_tool_call_penalty", 0.0)),
                     "output_format_penalty": float(agent_data.extra_fields.get("output_format_penalty", 0.0)),
-                    "action_point_not_found_penalty": float(
-                        agent_data.extra_fields.get("action_point_not_found_penalty", 0.0)
-                    ),
                     "response_length": response_len,
                     "trajectory_repeat_penalty": trajectory_repeat_penalty,
                     "pure_image_restoration_reward": pure_image_reward,
@@ -845,11 +874,14 @@ class ToolAgentLoop(AgentLoopBase):
                 agent_data.extra_fields.pop("_terminate_after_tool", None)
 
             # Finalize output
-            response_ids = agent_data.prompt_ids[-len(agent_data.response_mask) :]
+            response_ids = agent_data.prompt_ids[len(agent_data.prompt_ids) - len(agent_data.response_mask) :]
             prompt_ids = agent_data.prompt_ids[: len(agent_data.prompt_ids) - len(agent_data.response_mask)]
             multi_modal_data = {}
             if agent_data.image_data is not None:
-                multi_modal_data["images"] = agent_data.image_data
+                contexts = agent_data.extra_fields.get("restoration_turn_contexts")
+                multi_modal_data["images"] = [contexts[0]["image"]] if contexts else agent_data.image_data
+                if contexts:
+                    agent_data.extra_fields.setdefault("restoration_stop_allowed", [])
             if agent_data.video_data is not None:
                 multi_modal_data["videos"] = agent_data.video_data
 
@@ -890,6 +922,11 @@ class ToolAgentLoop(AgentLoopBase):
     async def _handle_pending_state(self, agent_data: AgentData, sampling_params: dict[str, Any]) -> AgentState:
         """Handle the pending state: prepare the prompt and start generation."""
         schemas = getattr(agent_data, "_active_tool_schemas", self.tool_schemas)
+        if getattr(agent_data, "data_source", "") == "restoration" and self._stop_min_successes is not None:
+            if not agent_data.image_data:
+                raise ValueError("Restoration rollout requires an image to replay the initial state")
+            if not self.current_restoration_prompt:
+                raise RuntimeError("State-dependent stop requires the restoration prompt builder")
         if self._uses_current_restoration_prompt(agent_data):
             agent_data.messages, schemas = self._build_current_restoration_decision_prompt(agent_data)
             agent_data._active_tool_schemas = schemas
@@ -919,6 +956,11 @@ class ToolAgentLoop(AgentLoopBase):
         if not ignore_termination and remaining_generated_tokens <= 0:
             return AgentState.TERMINATED
 
+        is_restoration = getattr(agent_data, "data_source", "") == "restoration"
+        stop_allowed = self._restoration_stop_allowed(agent_data) if is_restoration else False
+        require_logprobs = is_restoration and bool(sampling_params.get("logprobs"))
+        if require_logprobs and not agent_data.image_data:
+            raise ValueError("Restoration logprob reuse requires the image for every sampled turn")
         generation_params = dict(sampling_params)
         generation_params["max_new_tokens"] = max(0, remaining_generated_tokens)
         generation_params.pop("max_generated_response_length", None)
@@ -927,6 +969,16 @@ class ToolAgentLoop(AgentLoopBase):
                 generation_prompt_ids = getattr(agent_data, "generation_prompt_ids", None) or agent_data.prompt_ids
             else:
                 generation_prompt_ids = agent_data.prompt_ids
+            snapshot = None
+            if is_restoration and agent_data.image_data:
+                if len(agent_data.image_data) != 1 or agent_data.video_data:
+                    raise ValueError("Restoration replay expects exactly one active image and no video")
+                # Neither the mutable history nor the latest tool output is the state of an earlier turn.
+                snapshot = {
+                    "image": agent_data.image_data[0].copy(),
+                    "prompt_ids": list(generation_prompt_ids),
+                    "response_offset": len(agent_data.response_mask),
+                }
             output: TokenOutput = await self.server_manager.generate(
                 request_id=agent_data.request_id,
                 prompt_ids=generation_prompt_ids,
@@ -949,12 +1001,35 @@ class ToolAgentLoop(AgentLoopBase):
             if max_global_steps:
                 agent_data.extra_fields["max_global_steps"] = max_global_steps
 
+        # Validate the raw sample before the format guard can hide a missing/nonfinite suffix.
+        if require_logprobs:
+            if not output.token_ids or output.log_probs is None or len(output.log_probs) != len(output.token_ids):
+                raise ValueError("Restoration rollout requires one logprob per sampled token on every turn")
+            if any(not math.isfinite(p) or p > 0 for p in output.log_probs):
+                raise ValueError("Restoration rollout logprobs must be finite and nonpositive")
+            if len(agent_data.response_logprobs) != len(agent_data.response_mask):
+                raise ValueError("Restoration logprobs are misaligned before the next turn")
+
         agent_data.assistant_turns += 1
         response_ids, response_logprobs = self._apply_tool_call_format_guardrails(
             agent_data,
             output.token_ids,
             output.log_probs,
         )
+        if require_logprobs and (
+            not response_ids
+            or response_ids != output.token_ids[: len(response_ids)]
+            or response_logprobs != output.log_probs[: len(response_ids)]
+        ):
+            raise ValueError("Restoration guardrail must retain the same sampled token/logprob prefix")
+        if snapshot is not None:
+            snapshot["response_ids"] = list(response_ids)
+            if require_logprobs:
+                # Local check against flattened history before padding. Never send a second copy to Ray.
+                snapshot["sampled_logprobs"] = list(response_logprobs)
+            agent_data.extra_fields.setdefault("restoration_turn_contexts", []).append(snapshot)
+        if is_restoration and response_ids:
+            agent_data.extra_fields.setdefault("restoration_stop_allowed", []).append(stop_allowed)
         agent_data.response_ids = response_ids
         agent_data.prompt_ids += agent_data.response_ids
         if getattr(agent_data, "data_source", "") == "alfworld" and getattr(
@@ -987,12 +1062,14 @@ class ToolAgentLoop(AgentLoopBase):
         # transition. The parser reads parameter types from these schemas;
         # admissible-action membership is validated separately by the tool.
         active_tools = getattr(agent_data, "_active_tools", self.tools)
-        if getattr(agent_data, "data_source", "") == "alfworld":
+        if getattr(agent_data, "data_source", "") == "alfworld" or (
+            is_restoration and self._stop_min_successes is not None
+        ):
             tools = getattr(agent_data, "_active_tool_schemas", None)
             if tools is None:
                 tools = [tool.tool_schema for tool in active_tools.values()]
             # ``apply_chat_template`` consumes serialized dictionaries, while
-            # the ALFWorld parser accesses typed schema fields.
+            # the parser accesses typed schema fields.
             tools = [
                 OpenAIFunctionToolSchema.model_validate(tool) if isinstance(tool, dict) else tool for tool in tools
             ]
@@ -1009,25 +1086,16 @@ class ToolAgentLoop(AgentLoopBase):
         if getattr(agent_data, "data_source", "") == "restoration":
             response_text = self.tokenizer.decode(agent_data.response_ids)
             if not self._has_valid_think_block(response_text):
-                self._apply_output_format_penalty(
-                    agent_data,
-                    reason="unclosed_think_block",
-                    response_len=len(agent_data.response_ids),
-                    model_response=response_text,
-                    marks_invalid_tool=True,
-                )
-            elif agent_data.tool_calls:
-                for tool_call in agent_data.tool_calls:
-                    if tool_call.name != "restore_image":
-                        continue
-                    try:
-                        arguments = json.loads(tool_call.arguments)
-                    except (TypeError, json.JSONDecodeError):
-                        continue
-                    action = arguments.get("action") if isinstance(arguments, dict) else None
-                    if isinstance(action, str):
-                        self._apply_action_point_penalty(agent_data, response_text, action)
-                    break
+                # Without a parsed call, the stronger no-call/XML penalty subsumes unclosed thinking.
+                if not self._balanced_rewards or agent_data.tool_calls:
+                    self._apply_output_format_penalty(
+                        agent_data,
+                        reason="unclosed_think_block",
+                        response_len=len(agent_data.response_ids),
+                        model_response=response_text,
+                        marks_invalid_tool=True,
+                    )
+            # Action mention/alignment is an Actor diagnostic, never a rollout reward.
 
         if agent_data.tool_calls:
             # If we are at max turns, still execute the tool call (e.g. "stop")
@@ -1075,7 +1143,7 @@ class ToolAgentLoop(AgentLoopBase):
 
         # Check if any tool response signals a stop action — this must terminate the loop.
         # We detect it via the metrics dict returned by _call_tool (action == "stop").
-        stop_triggered = any(res.get("action") == "stop" for _, _, res in responses)
+        stop_triggered = any(res.get("action") == "stop" and not res.get("error") for _, _, res in responses)
 
         use_current_restoration_prompt = self._uses_current_restoration_prompt(agent_data)
 
@@ -1134,7 +1202,7 @@ class ToolAgentLoop(AgentLoopBase):
                 agent_data.tool_rewards.append(reward_value)
                 # Record action name for trajectory-level duplicate penalty
                 action_name = tool_metrics.get("action")
-                if getattr(agent_data, "data_source", "") == "restoration" and action_name == "stop":
+                if use_latest_image_context and action_name == "stop" and not tool_metrics.get("error"):
                     agent_data.stop_rewards.append(reward_value)
                 if action_name:
                     agent_data.action_history.append(action_name)
@@ -1251,8 +1319,9 @@ class ToolAgentLoop(AgentLoopBase):
     ) -> tuple[ToolResponse, float, dict]:
         """Call tool and return tool response."""
         active_tools = getattr(agent_data, "_active_tools", self.tools)
+        tool = None
         try:
-            # TODO: append malformed tool_call to the prompt: invalid function name or arguments
+            # Validate model arguments before entering the environment.
             tool_name = tool_call.name
             tool_args = json.loads(tool_call.arguments)
             tool = active_tools[tool_name]
@@ -1316,6 +1385,8 @@ class ToolAgentLoop(AgentLoopBase):
                     details={"action": action},
                 )
         except json.JSONDecodeError as e:
+            if self._balanced_rewards and tool is not None:
+                raise  # Invalid environment data, not malformed model arguments.
             logger.warning("Error when executing tool: invalid tool arguments for '%s': %s", tool_call.name, e)
             penalty = self.INVALID_TOOL_CALL_PENALTY
             self._record_invalid_tool_call(agent_data, reason="invalid_json_arguments", penalty=penalty)
@@ -1332,6 +1403,8 @@ class ToolAgentLoop(AgentLoopBase):
                 {"error": "invalid_json_arguments", "skip_tool_call_reward": True},
             )
         except KeyError:
+            if self._balanced_rewards and tool is not None:
+                raise  # The tool was resolved; a missing internal key is not an unknown tool.
             logger.warning(f"Error when executing tool: unknown tool '{tool_call.name}'")
             penalty = self.INVALID_TOOL_CALL_PENALTY
             self._record_invalid_tool_call(
@@ -1361,6 +1434,9 @@ class ToolAgentLoop(AgentLoopBase):
                 },
             )
         except Exception as e:
+            if self._balanced_rewards:
+                # A failed environment retry must never become a zero-reward policy example.
+                raise
             logger.warning(f"Error when executing tool: {e}")
             agent_data.extra_fields["tool_execution_error_penalty_applied"] = True
             agent_data.extra_fields["tool_execution_error_penalty_reason"] = type(e).__name__

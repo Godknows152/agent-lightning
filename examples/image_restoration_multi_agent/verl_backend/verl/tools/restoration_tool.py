@@ -48,10 +48,13 @@ import asyncio
 import hashlib
 import json
 import logging
+import math
 import os
 import shutil
+import gc
 import subprocess
 import sys
+import tempfile
 import time
 from contextlib import asynccontextmanager
 from concurrent.futures import ThreadPoolExecutor
@@ -161,6 +164,7 @@ DEGRADATION_ACTION_AFFINITY: dict[str, dict[str, float]] = {
 
 # Legacy IQA metric weights per degradation type (QAlign, MANIQA, MUSIQ, CLIPIQA, NIQE).
 # Prefer loading a data-driven map from local training data via ``iqa_weight_map_path``.
+# balanced_v1 changes penalties only: preserve the IQA weights for comparable image gains.
 SCORE_WEIGHT_MAP: dict[str, list[float]] = {
     "night": [2.0 / 9, 2.0 / 9, 0.0, 2.0 / 9, 3.0 / 9],
     "low_light": [2.0 / 9, 2.0 / 9, 0.0, 2.0 / 9, 3.0 / 9],
@@ -660,13 +664,15 @@ class _ToolResultDiskCache:
                 self._remove_entry(entry_dir)
                 return None
 
-            output_path = Path(output_dir) / f"{Path(input_path).stem}_{action}_{uuid4().hex[:8]}.png"
-            output_path.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(image_path, output_path)
-
-            metadata["last_access"] = now
-            metadata["hits"] = int(metadata.get("hits", 0)) + 1
-            self._write_json_atomic(metadata_path, metadata)
+            # A trajectory must never hold the shared cache file itself. Avoid rewriting
+            # metadata on hits: a stale reader must not replace another producer's scores.
+            with tempfile.NamedTemporaryFile(dir=output_dir, prefix="cached_", suffix=".png", delete=False) as out:
+                with image_path.open("rb") as source:
+                    shutil.copyfileobj(source, out)
+            output_path = Path(out.name)
+            if metadata.get("cache_key") != cache_key or metadata.get("output_sha256") != self._hash_file(out.name):
+                raise ValueError("Cached restoration image and metadata do not match")
+            os.utime(metadata_path, None)
             if _cache_cleanup_due("tool_result", self.cache_dir, self.cleanup_interval):
                 self.cleanup(force=True)
 
@@ -704,12 +710,9 @@ class _ToolResultDiskCache:
             if cache_key is None or input_hash is None:
                 cache_key, input_hash = self.build_key(action, input_path)
             entry_dir = self._entry_dir(cache_key)
-            entry_dir.mkdir(parents=True, exist_ok=True)
-
-            image_path = entry_dir / "image.png"
-            tmp_image_path = entry_dir / f"image.png.{os.getpid()}.{uuid4().hex}.tmp"
-            shutil.copy2(output_path, tmp_image_path)
-            os.replace(tmp_image_path, image_path)
+            entry_dir.parent.mkdir(parents=True, exist_ok=True)
+            if entry_dir.is_dir():
+                return cache_key
 
             cached_result = {
                 key: self._json_safe(value) for key, value in result.items() if key not in {"output_path", "cache_hit"}
@@ -726,7 +729,18 @@ class _ToolResultDiskCache:
                 "iqa_scores": [float(score) for score in iqa_scores],
                 "result": cached_result,
             }
-            self._write_json_atomic(entry_dir / "metadata.json", metadata)
+            # Single-flight only coordinates tasks inside this process. Publish the complete
+            # pair atomically; another Ray process may win the race for the same input key.
+            with tempfile.TemporaryDirectory(prefix=".pending-", dir=entry_dir.parent) as staging:
+                image_path = Path(staging) / "image.png"
+                shutil.copyfile(output_path, image_path)
+                metadata["output_sha256"] = self._hash_file(str(image_path))
+                self._write_json_atomic(Path(staging) / "metadata.json", metadata)
+                try:
+                    os.rename(staging, entry_dir)
+                except OSError:
+                    if not entry_dir.is_dir():
+                        raise
             if _cache_cleanup_due("tool_result", self.cache_dir, self.cleanup_interval):
                 self.cleanup(force=True)
             return cache_key
@@ -747,7 +761,7 @@ class _ToolResultDiskCache:
 
         for shard_dir in shard_dirs:
             for entry_dir in list(shard_dir.iterdir()):
-                if not entry_dir.is_dir():
+                if not entry_dir.is_dir() or entry_dir.name.startswith(".pending-"):
                     continue
                 metadata_path = entry_dir / "metadata.json"
                 image_path = entry_dir / "image.png"
@@ -758,7 +772,7 @@ class _ToolResultDiskCache:
                     with open(metadata_path, encoding="utf-8") as file_obj:
                         metadata = json.load(file_obj)
                     created_at = float(metadata.get("created_at", 0.0))
-                    last_access = float(metadata.get("last_access", created_at))
+                    last_access = metadata_path.stat().st_mtime
                     if self.ttl_seconds > 0 and now - created_at > self.ttl_seconds:
                         self._remove_entry(entry_dir)
                         continue
@@ -786,6 +800,14 @@ class _RestorationRuntimeWorker:
     iqa_device: str
     toolkit: Any
     iqa: Any | None
+
+
+def _candidate_command(entrypoint, root, runtime, device):
+    return [
+        sys.executable, str(entrypoint), "--adapter", "candidate", "--model", str(runtime["model"]),
+        "--external-tools-root", str(root), "--repo", str(Path(root) / runtime["repo"]),
+        "--checkpoint", str(Path(root) / runtime["checkpoint"]), "--device", str(device),
+    ]
 
 
 class _RestorationRuntimePool:
@@ -848,6 +870,9 @@ class _RestorationRuntimePool:
             self.workers.append(worker)
             self._available_worker_indices.put(index)
 
+        self.candidates = None
+        self.scheduler = None
+        self.park = False
         if preload:
             self.preload_models()
 
@@ -873,7 +898,53 @@ class _RestorationRuntimePool:
         finally:
             self._available_worker_indices.put(worker_index)
 
-    async def run(self, fn):
+    @staticmethod
+    def _dispatch(worker, fn):
+        with torch.cuda.device(worker.device):
+            return fn(worker)
+
+    def _parallel(self, fn):
+        from concurrent.futures import wait
+
+        futures = [self._executor.submit(self._dispatch, worker, fn) for worker in self.workers]
+        wait(futures)
+        for future in futures:
+            future.result()
+
+    def prepare_sampling(self, cfg):
+        from verl.tools.candidate_pool import CandidatePool
+        from verl.tools.restoration_lpt import LPTScheduler
+
+        self.park = bool(cfg.get("park_models_on_cpu"))
+        if cfg.get("schedule_lpt") and self.scheduler is None:
+            self.scheduler = LPTScheduler(self.workers, self._executor, self._dispatch)
+        elif not cfg.get("schedule_lpt"):
+            self.scheduler = None
+        if self.park:
+            self._parallel(lambda worker: worker.toolkit.resume_models_on_gpu())
+        # Cold construction still touches global diffusers/import state.
+        self.preload_models()
+        if cfg.get("persistent_candidates"):
+            self.candidates = CandidatePool()
+            _, runtimes, _ = _load_tool_runtime_config(cfg["tool_registry_path"])
+            focal = runtimes["focalnet_dehaze"]
+
+            def warm(worker):
+                cmd = _candidate_command(cfg["restoration_entrypoint"], cfg["external_tools_root"], focal, worker.device)
+                self.candidates.warm(cmd, float(cfg.get("candidate_timeout_seconds", 600)))
+
+            self._parallel(warm)
+
+    async def run(self, fn, *, action="identity_iqa", image=None, model=None):
+        if self.scheduler is not None:
+            from PIL import Image
+
+            pixels = 0
+            if image:
+                with Image.open(image) as src:
+                    pixels = src.width * src.height
+            loaded = self.candidates.is_loaded if self.candidates else lambda device, name: False
+            return await self.scheduler.run(fn, action, pixels or 1, model, loaded)
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(self._executor, self._run_with_worker, fn)
 
@@ -891,6 +962,14 @@ class _RestorationRuntimePool:
         logger.info("Preloaded restoration models on %d runtime workers", len(self.workers))
 
     def unload_all_models(self) -> None:
+        if self.candidates is not None:
+            self.candidates.close()
+            self.candidates = None
+        if self.park:
+            self._parallel(lambda worker: worker.toolkit.park_models_on_cpu())
+            gc.collect()
+            torch.cuda.empty_cache()
+            return
         futures = [self._executor.submit(worker.toolkit.unload_all_models) for worker in self.workers]
         for future in futures:
             future.result()
@@ -998,7 +1077,7 @@ def preload_restoration_models_for_sampling(tool_config_path: str) -> bool:
             iqa_qalign_path=iqa_qalign_path,
             iqa_metric_config_path=iqa_metric_config_path,
         )
-        pool.preload_models()
+        pool.prepare_sampling(runtime_cfg)
         logger.info("Preloaded replicated restoration runtime pool for sampling stage")
         return True
 
@@ -1024,6 +1103,11 @@ def keep_restoration_models_loaded_between_sampling_steps(tool_config_path: str)
     return bool(runtime_cfg and runtime_cfg.get("keep_models_loaded_between_sampling_steps", False))
 
 
+async def drain_restoration_requests() -> None:
+    if _runtime_pool_instance is not None and _runtime_pool_instance.scheduler is not None:
+        await _runtime_pool_instance.scheduler.drain()
+
+
 def unload_restoration_models_after_sampling() -> bool:
     """Unload all restoration models at sampling stage end."""
     unloaded = False
@@ -1037,6 +1121,10 @@ def unload_restoration_models_after_sampling() -> bool:
         logger.info("Unloaded replicated restoration runtime pool after sampling stage")
         unloaded = True
     return unloaded
+
+
+class RestorationEnvironmentError(RuntimeError):
+    """A restoration or IQA failure that must abort the rollout, not penalize the policy."""
 
 
 class RestorationTool(BaseTool):
@@ -1073,6 +1161,8 @@ class RestorationTool(BaseTool):
         self.iqa_qalign_path = config.get("iqa_qalign_path", None)
         self.iqa_metric_config_path = config.get("iqa_metric_config_path", None)
         self.iqa_weight_map_path = config.get("iqa_weight_map_path", None)
+        self.reward_profile = config.get("reward_profile")
+        self.balanced_rewards = self.reward_profile == "balanced_v1"
         self.reward_mode = str(config.get("reward_mode", REWARD_MODE_STEP_MIXED_V1))
         if self.reward_mode not in SUPPORTED_REWARD_MODES:
             raise ValueError(
@@ -1091,6 +1181,10 @@ class RestorationTool(BaseTool):
         self.repeat_action_penalty = float(config.get("repeat_action_penalty", REPEAT_ACTION_PENALTY))
         self.repeat_low_gain_penalty = float(config.get("repeat_low_gain_penalty", REPEAT_LOW_GAIN_PENALTY))
         self.repeat_low_gain_threshold = float(config.get("repeat_low_gain_threshold", REPEAT_LOW_GAIN_THRESHOLD))
+        # A schema constraint, distinct from the legacy reward-only early-stop threshold.
+        self.min_stop_successes = (
+            max(1, int(config["prompt_min_stop_tool_calls"])) if "prompt_min_stop_tool_calls" in config else 0
+        )
         self.stop_min_step = int(config.get("stop_min_step", STOP_MIN_STEP))
         self.stop_iqa_delta_threshold = float(config.get("stop_iqa_delta_threshold", STOP_IQA_DELTA_THRESHOLD))
         self.stop_early_penalty = float(config.get("stop_early_penalty", STOP_EARLY_PENALTY))
@@ -1182,7 +1276,7 @@ class RestorationTool(BaseTool):
             f"RestorationTool initialized: device={self.device}, iqa_device={self.iqa_device}, "
             f"worker_devices={self.worker_devices}, iqa_devices={self.iqa_devices}, "
             f"use_iqa={self.use_iqa}, normalize_iqa_scores={self.normalize_iqa_scores}, "
-            f"reward_mode={self.reward_mode}, "
+            f"reward_mode={self.reward_mode}, reward_profile={self.reward_profile}, "
             f"alpha={self.alpha}, reward_scale={self.reward_scale}, "
             f"tool_call_cost={self.tool_call_cost}, "
             f"final_iqa_reward_scale={self.final_iqa_reward_scale}, "
@@ -1221,9 +1315,12 @@ class RestorationTool(BaseTool):
 
     def _build_tool_result_cache_signature(self) -> dict[str, Any]:
         return {
+            # Previous retries could transform their own input and publish under its original key.
+            "isolated_attempts": True,
             "tool_registry": self._path_signature(self.tool_registry_path, hash_file=True),
             "candidate_tool_runtimes": _ToolResultDiskCache._json_safe(self.candidate_tool_runtimes),
             "preload_models": _ToolResultDiskCache._json_safe(self.preload_models),
+            **({"strict_iqa": True} if self.balanced_rewards else {}),
             "use_iqa": self.use_iqa,
             "normalize_iqa_scores": self.normalize_iqa_scores,
             "iqa_stats": self._path_signature(self.iqa_stats_path, hash_file=True),
@@ -1233,6 +1330,7 @@ class RestorationTool(BaseTool):
 
     def _build_iqa_cache_signature(self) -> dict[str, Any]:
         return {
+            **({"strict_iqa": True} if self.balanced_rewards else {}),
             "use_iqa": self.use_iqa,
             "normalize_iqa_scores": self.normalize_iqa_scores,
             "iqa_stats": self._path_signature(self.iqa_stats_path, hash_file=True),
@@ -1291,28 +1389,23 @@ class RestorationTool(BaseTool):
 
         external_tools_root = Path(self.external_tools_root)
         output_path = Path(output_dir) / f"{Path(input_path).stem}_{action}_{uuid4().hex[:8]}.png"
-        repo = external_tools_root / str(runtime["repo"])
-        checkpoint = external_tools_root / str(runtime["checkpoint"])
-        cmd = [
-            sys.executable,
-            str(self.restoration_entrypoint),
-            "--adapter",
-            "candidate",
-            "--model",
-            str(runtime["model"]),
-            "--external-tools-root",
-            str(external_tools_root),
-            "--repo",
-            str(repo),
-            "--checkpoint",
-            str(checkpoint),
-            "--input",
-            str(input_path),
-            "--output",
-            str(output_path),
-            "--device",
-            str(device),
-        ]
+        cmd = _candidate_command(self.restoration_entrypoint, external_tools_root, runtime, device)
+        cmd.extend(["--input", str(input_path), "--output", str(output_path)])
+        candidates = self.runtime_pool.candidates if self.use_parallel_workers else None
+        if candidates is not None:
+            metadata = candidates.run(cmd, self.candidate_timeout_seconds)
+        else:
+            metadata = self._run_once(cmd, action)
+        if not output_path.is_file():
+            raise RuntimeError(f"candidate action {action} did not produce an image: {output_path}")
+        return {
+            "output_path": str(output_path),
+            "adapter": "candidate",
+            "model": str(runtime["model"]),
+            "metadata": metadata,
+        }
+
+    def _run_once(self, cmd, action):
         completed = subprocess.run(
             cmd,
             check=False,
@@ -1332,14 +1425,7 @@ class RestorationTool(BaseTool):
                 except json.JSONDecodeError:
                     metadata = {}
                 break
-        if not output_path.is_file():
-            raise RuntimeError(f"candidate action {action} did not produce an image: {output_path}")
-        return {
-            "output_path": str(output_path),
-            "adapter": "candidate",
-            "model": str(runtime["model"]),
-            "metadata": metadata,
-        }
+        return metadata
 
     def get_openai_tool_schema(self) -> OpenAIFunctionToolSchema:
         return self.tool_schema
@@ -1347,25 +1433,38 @@ class RestorationTool(BaseTool):
     def _zero_iqa_scores(self) -> list[float]:
         return [0.0] * len(self.default_weight)
 
+    def _check_scores(self, scores: list[float]) -> list[float]:
+        if self.balanced_rewards and (
+            len(scores) != len(self.default_weight) or not all(math.isfinite(value) for value in scores)
+        ):
+            raise ValueError("Invalid IQA score count or non-finite score")
+        return scores
+
     def _get_iqa_scores(self, image_path: str) -> list[float]:
         """Compute IQA scores for an image in the configured metric order."""
         if not self.use_iqa:
             return self._zero_iqa_scores()
         try:
             scores = self.iqa.get_iqa_score(image_path)
-            return list(scores)
+            return self._check_scores(list(scores))
         except Exception as e:
+            if self.balanced_rewards:
+                raise
             logger.warning(f"IQA scoring failed for {image_path}: {e}")
             return self._zero_iqa_scores()
 
     def _get_iqa_scores_on_worker(self, worker: _RestorationRuntimeWorker, image_path: str) -> list[float]:
         """Compute IQA scores using the scorer attached to a runtime worker."""
+        if self.balanced_rewards and self.use_iqa and worker.iqa is None:
+            raise RuntimeError("IQA scorer is missing on the restoration worker")
         if not self.use_iqa or worker.iqa is None:
             return self._zero_iqa_scores()
         try:
             scores = worker.iqa.get_iqa_score(image_path)
-            return list(scores)
+            return self._check_scores(list(scores))
         except Exception as e:
+            if self.balanced_rewards:
+                raise
             logger.warning(
                 "IQA scoring failed for %s on worker %s (%s): %s",
                 image_path,
@@ -1378,7 +1477,7 @@ class RestorationTool(BaseTool):
     async def _aget_iqa_scores(self, image_path: str) -> list[float]:
         """Async IQA scoring that uses the replicated runtime pool when enabled."""
         if self.use_parallel_workers:
-            return await self.runtime_pool.run(lambda worker: self._get_iqa_scores_on_worker(worker, image_path))
+            return await self.runtime_pool.run(lambda worker: self._get_iqa_scores_on_worker(worker, image_path), image=image_path)
         return self._get_iqa_scores(image_path)
 
     async def _aget_cached_identity_iqa_scores(self, image_path: str) -> list[float]:
@@ -1429,7 +1528,7 @@ class RestorationTool(BaseTool):
                     return result, curr_scores, worker.index, worker.device, worker.iqa_device
 
                 result, curr_scores, worker_index, worker_device, worker_iqa_device = await self.runtime_pool.run(
-                    _restore_and_score
+                    _restore_and_score, action=action, image=current_image, model=self.candidate_tool_runtimes[action]["model"]
                 )
                 logger.info(
                     "Instance %s: worker %s completed candidate '%s' (tool=%s, iqa=%s)",
@@ -1460,7 +1559,7 @@ class RestorationTool(BaseTool):
                 return result, curr_scores, worker.index, worker.device, worker.iqa_device
 
             result, curr_scores, worker_index, worker_device, worker_iqa_device = await self.runtime_pool.run(
-                _restore_and_score
+                _restore_and_score, action=action, image=current_image
             )
             logger.info(
                 "Instance %s: worker %s completed '%s' (tool=%s, iqa=%s)",
@@ -1482,6 +1581,48 @@ class RestorationTool(BaseTool):
         curr_scores = self._get_iqa_scores(output_path) if output_path and os.path.exists(output_path) else []
         return result, curr_scores
 
+    async def _restore_for_rollout(
+        self, action: str, current_image: str, output_dir: str, instance_id: str
+    ) -> tuple[dict[str, Any], list[float], Any]:
+        """Run attempts on private copies; only a validated result may become the next input."""
+        from PIL import Image
+
+        retried = False
+        while True:
+            try:
+                # Some tools reuse their input basename; others may even write in place. Keep
+                # both their input and output private until the image and IQA checks complete.
+                with tempfile.TemporaryDirectory(prefix="attempt_", dir=output_dir) as scratch:
+                    source = Path(scratch) / Path(current_image).name
+                    shutil.copyfile(current_image, source)
+                    work = Path(scratch) / "results"
+                    work.mkdir()
+                    result, scores = await self._run_action_and_score(action, str(source), str(work), instance_id)
+                    output_path = result.get("output_path")
+                    if not output_path or not os.path.isfile(output_path):
+                        if not self.balanced_rewards:
+                            return result, scores, None
+                        raise FileNotFoundError("Restoration produced no output image")
+                    pil_img = None
+                    if self.balanced_rewards:
+                        self._check_scores(scores)
+                        with Image.open(output_path) as image:
+                            pil_img = image.convert("RGB")
+                    # Never retain a toolkit-owned path, symlink or hard link to a mutable input.
+                    with tempfile.NamedTemporaryFile(
+                        dir=output_dir, prefix="restored_", suffix=Path(output_path).suffix, delete=False
+                    ) as snapshot:
+                        with open(output_path, "rb") as restored:
+                            shutil.copyfileobj(restored, snapshot)
+                    return {**result, "output_path": snapshot.name}, scores, pil_img
+            except Exception as exc:
+                if not self.balanced_rewards:
+                    raise
+                if retried:
+                    raise RestorationEnvironmentError(f"Restoration failed twice for {instance_id}: {action}") from exc
+                retried = True
+                logger.warning("Retrying restoration for %s (%s): %s", instance_id, action, exc)
+
     def _repeat_type_key(self, action: str) -> str:
         """Return the exact action key used for repeat penalties.
 
@@ -1498,7 +1639,8 @@ class RestorationTool(BaseTool):
         """Penalize exact-tool repeats only when their marginal IQA gain is low."""
         if repeat_count <= 0 or marginal > self.repeat_low_gain_threshold:
             return 0.0
-        return (self.repeat_action_penalty + self.repeat_low_gain_penalty) * repeat_count
+        penalty = (self.repeat_action_penalty + self.repeat_low_gain_penalty) * repeat_count
+        return min(1.5, penalty) if self.balanced_rewards else penalty
 
     def _calculate_reward(
         self,
@@ -1742,7 +1884,11 @@ class RestorationTool(BaseTool):
             for call in calls
             if call.get("action") != "stop" and call.get("status", "success") == "success"
         ]
-        stop_rewards = [float(call.get("reward", 0.0)) for call in calls if call.get("action") == "stop"]
+        stop_rewards = [
+            float(call.get("reward", 0.0))
+            for call in calls
+            if call.get("action") == "stop" and call.get("status", "stopped") == "stopped"
+        ]
         call_rewards = [float(call.get("reward", 0.0)) for call in calls]
         if not calls:
             call_rewards = [float(value) for value in instance.get("rewards_history", [])]
@@ -1955,15 +2101,28 @@ class RestorationTool(BaseTool):
             instance_id = str(uuid4())
 
         instance_output_dir = os.path.join(self.output_dir, instance_id)
-        os.makedirs(instance_output_dir, exist_ok=True)
-
         weights = self.score_weight_map.get(degradation_type, self.default_weight)
 
-        # Original IQA is deterministic and shared by all GRPO rollouts of the
-        # same sample. Cache it across tool instances and training launches.
-        identity_scores = (
-            await self._aget_cached_identity_iqa_scores(original_image) if original_image else self._zero_iqa_scores()
-        )
+        # Retry before registering an instance. Never replace a failed IQA read with a policy score.
+        for attempt in range(2):
+            try:
+                os.makedirs(instance_output_dir, exist_ok=True)
+                if self.balanced_rewards and not original_image:
+                    raise ValueError("Missing restoration input image")
+                identity_scores = (
+                    await self._aget_cached_identity_iqa_scores(original_image)
+                    if original_image
+                    else self._zero_iqa_scores()
+                )
+                self._check_scores(identity_scores)
+                break
+            except Exception as exc:
+                if not self.balanced_rewards:
+                    raise
+                if attempt:
+                    msg = f"Failed to initialize restoration instance {instance_id}"
+                    raise RestorationEnvironmentError(msg) from exc
+                logger.warning("Retrying restoration initialization for %s: %s", instance_id, exc)
 
         self._instance_dict[instance_id] = {
             "original_image": original_image,
@@ -2010,8 +2169,14 @@ class RestorationTool(BaseTool):
 
         allowed_actions = getattr(self, "allowed_actions", ALLOWED_ACTIONS)
         instance = self._instance_dict.get(instance_id)
-        if action is None or action not in allowed_actions:
-            allowed_model_actions = sorted(self.model_to_runtime_actions)
+        stop_unavailable = instance is not None and instance["step"] < self.min_stop_successes
+        if action is None or action not in allowed_actions or (action == "stop" and stop_unavailable):
+            invalid_reward = -3.0 if self.balanced_rewards else INVALID_ACTION_REWARD
+            allowed_model_actions = sorted(
+                name
+                for name, runtime in self.model_to_runtime_actions.items()
+                if not stop_unavailable or runtime != "stop"
+            )
             error_msg = f"Invalid action '{model_action}'. Allowed: {', '.join(allowed_model_actions)}"
             if instance is not None:
                 self._append_trajectory_call(
@@ -2019,13 +2184,13 @@ class RestorationTool(BaseTool):
                     model_action,
                     status="error",
                     restoration_step=int(instance.get("step", 0)),
-                    reward=INVALID_ACTION_REWARD,
+                    reward=invalid_reward,
                     error="invalid_action",
                 )
             logger.warning(error_msg)
             return (
                 ToolResponse(text=error_msg),
-                INVALID_ACTION_REWARD,
+                invalid_reward,
                 {
                     "model_action": model_action,
                     "error": "invalid_action",
@@ -2035,6 +2200,8 @@ class RestorationTool(BaseTool):
 
         if instance is None:
             error_msg = f"Instance {instance_id} not found"
+            if self.balanced_rewards:
+                raise RestorationEnvironmentError(error_msg)
             logger.error(error_msg)
             return (
                 ToolResponse(text=error_msg),
@@ -2093,11 +2260,15 @@ class RestorationTool(BaseTool):
             )
 
         current_image = instance["current_image"]
-        output_dir = instance["output_dir"]
 
         try:
+            # Cache materializations and fresh results both own one unique per-call directory.
+            output_dir = tempfile.mkdtemp(
+                prefix=f"step_{instance['step'] + 1:02d}_{action}_", dir=instance["output_dir"]
+            )
             logger.info(f"Instance {instance_id}: applying '{action}' to {current_image}")
             cache_hit = False
+            pil_img = None
             cache_key = None
             input_hash = None
             if self.tool_result_cache.enabled:
@@ -2142,7 +2313,7 @@ class RestorationTool(BaseTool):
                                 cache_key,
                             )
                         else:
-                            result, curr_scores = await self._run_action_and_score(
+                            result, curr_scores, pil_img = await self._restore_for_rollout(
                                 action,
                                 current_image,
                                 output_dir,
@@ -2159,7 +2330,7 @@ class RestorationTool(BaseTool):
                                     input_hash=input_hash,
                                 )
                 else:
-                    result, curr_scores = await self._run_action_and_score(
+                    result, curr_scores, pil_img = await self._restore_for_rollout(
                         action,
                         current_image,
                         output_dir,
@@ -2169,6 +2340,8 @@ class RestorationTool(BaseTool):
             output_path = result.get("output_path")
             if not output_path or not os.path.exists(output_path):
                 error_msg = "Restoration failed: no output generated"
+                if self.balanced_rewards:
+                    raise RestorationEnvironmentError(error_msg)
                 self._append_trajectory_call(
                     instance,
                     action,
@@ -2183,6 +2356,13 @@ class RestorationTool(BaseTool):
                     FAILURE_REWARD,
                     {"error": "restoration_failed", "skip_tool_call_reward": True},
                 )
+
+            if self.balanced_rewards and cache_hit:
+                from PIL import Image
+
+                self._check_scores(curr_scores)
+                with Image.open(output_path) as image:
+                    pil_img = image.convert("RGB")
 
             prev_scores = instance["scores_history"][-1]
             identity_scores = instance["identity_scores"]
@@ -2235,13 +2415,13 @@ class RestorationTool(BaseTool):
             )
 
             # Build response with restored image
-            pil_img = None
-            try:
-                from PIL import Image as PILImage
+            if not self.balanced_rewards:
+                try:
+                    from PIL import Image as PILImage
 
-                pil_img = PILImage.open(output_path).convert("RGB")
-            except Exception as e:
-                logger.warning(f"Could not load result image with PIL: {e}")
+                    pil_img = PILImage.open(output_path).convert("RGB")
+                except Exception as e:
+                    logger.warning(f"Could not load result image with PIL: {e}")
 
             response = ToolResponse(
                 image=[pil_img] if pil_img is not None else None,
@@ -2313,6 +2493,10 @@ class RestorationTool(BaseTool):
 
         except Exception as e:
             error_msg = f"Restoration error during '{action}': {e}"
+            if self.balanced_rewards:
+                if isinstance(e, RestorationEnvironmentError):
+                    raise
+                raise RestorationEnvironmentError(error_msg) from e
             self._append_trajectory_call(
                 instance,
                 action,

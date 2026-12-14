@@ -13,8 +13,10 @@
 # limitations under the License.
 
 import asyncio
+from types import SimpleNamespace
 
 import numpy as np
+import pytest
 
 from verl.experimental.agent_loop.tool_agent_loop import AgentData, AgentState, ToolAgentLoop
 from verl.experimental.agent_loop.tool_parser import FunctionCall
@@ -523,14 +525,191 @@ def test_executed_stop_reward_is_recorded_separately() -> None:
     assert agent_data.total_tool_calls == 1
 
 
-def test_missing_action_penalty_uses_current_thought_and_canonical_called_action() -> None:
-    loop = _loop_with_text("")
-    data = _agent_data()
+@pytest.mark.parametrize("balanced", [False, True])
+@pytest.mark.parametrize("thought", ["another tool", "scunet2", "scunet and scunet", "SCUNET"])
+def test_thought_action_location_never_changes_rollout_reward(balanced, thought):
     call = "<tool_call><function=restore_image><parameter=action>scunet</parameter></function></tool_call>"
-    loop._apply_action_point_penalty(data, "use `SCUNET`</think>" + call, "scunet")
-    loop._apply_action_point_penalty(data, "no closing tag" + call, "scunet")
-    loop._apply_action_point_penalty(data, "choose another</think>" + call.replace("scunet", "unknown"), "unknown")
-    assert data.tool_rewards == []
-    loop._apply_action_point_penalty(data, "choose scunet2</think>" + call, "scunet")
-    assert data.tool_rewards == [loop.ACTION_POINT_NOT_FOUND_PENALTY]
-    assert data.extra_fields["penalty_records"][0]["reason"] == "action_not_found_in_thinking"
+    text = thought + "</think>" + call
+    loop = _balanced_loop(text) if balanced else _loop_with_text(text)
+    loop.tools = {"restore_image": SimpleNamespace(tool_schema={})}
+    loop.max_generated_response_length = 2500
+    loop.max_assistant_turns = loop.max_user_turns = 10
+
+    async def generate(**kwargs):
+        return SimpleNamespace(
+            token_ids=[1, 2, 3], log_probs=None, num_preempted=0, extra_fields={}, routed_experts=None
+        )
+
+    async def extract(ids, schemas):
+        return None, [FunctionCall(name="restore_image", arguments='{"action":"scunet"}')]
+
+    loop.server_manager = SimpleNamespace(generate=generate)
+    loop.tool_parser = SimpleNamespace(extract_tool_calls=extract)
+    data = _agent_data()
+    data.tool_rewards = [1.25]
+    assert asyncio.run(loop._handle_generating_state(data, {})) == AgentState.PROCESSING_TOOLS
+    assert data.tool_rewards == [1.25]
+    assert not data.extra_fields.get("penalty_records")
+    assert "action_point_not_found_penalty" not in data.extra_fields
+
+
+def _balanced_loop(text: str = "") -> ToolAgentLoop:
+    loop = _loop_with_text(text)
+    loop.tools = {"restore_image": SimpleNamespace(config={"reward_profile": "balanced_v1"})}
+    loop._configure_restoration_rewards()
+    return loop
+
+
+def test_balanced_budget_deduplicates_think_xml_and_no_tool() -> None:
+    loop = _balanced_loop("unfinished <tool_call>")
+    data = _agent_data()
+    for reason in ["generated_response_length_limit_reached", "unclosed_think_block"]:
+        loop._apply_output_format_penalty(data, reason=reason, response_len=3)
+    loop._classify_restoration_turn_without_parsed_tool(data, generated_budget_exhausted=True)
+    assert data.tool_rewards == [-5.0]
+    assert data.extra_fields["invalid_tool_call_penalty"] == -5.0
+    assert data.extra_fields["invalid_tool_call_penalty_applied"]
+    assert [r["reason"] for r in data.extra_fields["penalty_records"]] == ["generated_response_length_limit_reached"]
+    data.assistant_turns += 1
+    loop._apply_output_format_penalty(data, reason="unclosed_think_block", response_len=3)
+    assert data.tool_rewards == [-5.0, -2.0]
+    assert data.extra_fields["output_format_penalty"] == -7.0
+
+
+@pytest.mark.parametrize("suffix, cost", [(4, -1.0), (5, -2.0)])
+def test_balanced_suffix_cost_is_independent_of_action_localization(suffix: int, cost: float) -> None:
+    loop = _balanced_loop()
+    loop.tokenizer = _TokenSequenceTokenizer()
+    data = _agent_data()
+    for _ in range(2):
+        kept, _ = loop._apply_tool_call_format_guardrails(data, [1, 2, 3, suffix], None)
+        assert kept == [1, 2, 3]
+    assert data.tool_rewards == [cost]
+    assert loop.TRAJECTORY_REPEAT_PENALTY_SCALE == 0
+    assert _loop_with_text("").TRAJECTORY_REPEAT_PENALTY_SCALE == 1.0
+
+
+@pytest.mark.parametrize("text, reason", [("analysis", "no_tool_call"), ("<tool_call>", "malformed_tool_call_xml")])
+def test_balanced_unusable_response(text: str, reason: str) -> None:
+    data = _agent_data()
+    _balanced_loop(text)._classify_restoration_turn_without_parsed_tool(data, generated_budget_exhausted=False)
+    assert data.tool_rewards == [-3.0]
+    assert data.extra_fields["penalty_records"][0]["reason"] == reason
+
+
+@pytest.mark.parametrize(
+    "name, args", [("bad", "{}"), ("restore_image", "{"), ("restore_image", "[]"), ("restore_image", "{}")]
+)
+def test_balanced_invalid_invocations(name: str, args: str) -> None:
+    loop = _balanced_loop()
+    params = SimpleNamespace(properties={"action": {}}, required=["action"])
+    loop.tools["restore_image"].tool_schema = SimpleNamespace(function=SimpleNamespace(parameters=params))
+    data = _agent_data()
+    _, value, _ = asyncio.run(loop._call_tool(FunctionCall(name=name, arguments=args), {}, data))
+    assert value == -3.0
+    assert data.extra_fields["penalty_records"][0]["value"] == value
+
+
+@pytest.mark.parametrize("error", [RuntimeError, KeyError])
+def test_balanced_environment_failure_is_not_a_policy_sample(error: type[Exception]) -> None:
+    loop = _balanced_loop()
+    data = _agent_data()
+
+    async def fail(**kwargs):
+        raise error("runtime unavailable")
+
+    loop.tools["restore_image"].create = fail
+    with pytest.raises(error, match="runtime unavailable"):
+        asyncio.run(loop._call_tool(FunctionCall(name="restore_image", arguments='{"action":"scunet"}'), {}, data))
+    assert not data.tool_rewards and "penalty_records" not in data.extra_fields
+
+
+@pytest.mark.parametrize(("minimum", "required"), [(0, 1), (1, 1), (2, 2)])
+def test_configured_stop_schema_tracks_successes(minimum, required):
+    loop = _loop_with_text("")
+    loop.processor = None
+    loop.tools = {"restore_image": SimpleNamespace(config={"prompt_min_stop_tool_calls": minimum})}
+    loop._configure_restoration_rewards()
+    loop.current_restoration_prompt = _current_prompt_config()
+    agent_data = _agent_data()
+    agent_data.assistant_turns = 0
+    agent_data.current_prompt_history = []
+    _, schemas = loop._build_current_restoration_decision_prompt(agent_data)
+    assert schemas == [{"include_stop": False}]
+    agent_data.total_tool_calls = 99  # Neither attempted nor failed calls unlock stop.
+    for n in range(required + 1):
+        agent_data.assistant_turns += 1
+        agent_data.successful_action_history = ["scunet"] * n
+        agent_data.current_prompt_history = ["history"] * n
+        messages, schemas = loop._build_current_restoration_decision_prompt(agent_data)
+        assert schemas == [{"include_stop": n == required}]
+        assert [msg["role"] for msg in messages] == ["user"]
+        assert ('additional enum value "stop"' in messages[0]["content"]) == (n == required)
+        assert ("not available yet" in messages[0]["content"]) == (n < required)
+
+
+def test_rejected_stop_is_charged_once_and_does_not_end_the_episode():
+    loop = _loop_with_text("")
+    tool = _InvalidActionTool()
+    tool.config = {"prompt_min_stop_tool_calls": 1}
+    loop.tools = {"restore_image": tool}
+    loop._configure_restoration_rewards()
+    loop.current_restoration_prompt = _current_prompt_config()
+    loop.max_parallel_calls = 1
+    loop.processor = None
+    agent_data = _agent_data()
+    agent_data.current_prompt_history = []
+    agent_data.tool_calls = [FunctionCall(name="restore_image", arguments='{"action":"stop"}')]
+
+    async def apply_chat_template(messages, **kwargs):
+        assert "not available yet" in messages[0]["content"]
+        return [7, 8]
+
+    loop.apply_chat_template = apply_chat_template
+    assert asyncio.run(loop._handle_processing_tools_state(agent_data)) == AgentState.GENERATING
+    assert agent_data.stop_rewards == agent_data.successful_action_history == []
+    assert agent_data.tool_rewards == [-10.0]
+    assert [p["reason"] for p in agent_data.extra_fields["penalty_records"]] == ["invalid_restoration_action"]
+    assert agent_data._active_tool_schemas == [{"include_stop": False}]
+
+
+def test_generation_persists_stop_eligibility_and_uses_matching_parser_schema():
+    loop = _loop_with_text("scunet</think><tool_call></tool_call>")
+    loop.processor = None
+    loop.tools = {"restore_image": SimpleNamespace(config={"prompt_min_stop_tool_calls": 1})}
+    loop._configure_restoration_rewards()
+    loop.max_generated_response_length = 2500
+    loop.max_assistant_turns = loop.max_user_turns = 10
+    data = _agent_data()
+    data.assistant_turns = 0
+    enums = []
+
+    async def generate(**kwargs):
+        return SimpleNamespace(
+            token_ids=[1, 2, 3], log_probs=None, num_preempted=0, extra_fields={"trace": 1}, routed_experts=None
+        )
+
+    async def extract(ids, schemas):
+        enums.append(schemas[0].function.parameters.properties["action"].enum)
+        return None, [FunctionCall(name="restore_image", arguments='{"action":"scunet"}')]
+
+    loop.server_manager = SimpleNamespace(generate=generate)
+    loop.tool_parser = SimpleNamespace(extract_tool_calls=extract)
+    for eligible in [False, False, True]:
+        if eligible:
+            data.successful_action_history.append("scunet")
+        actions = ["scunet", "stop"] if eligible else ["scunet"]
+        schema = {
+            "name": "restore_image",
+            "description": "Restore",
+            "parameters": {
+                "type": "object",
+                "properties": {"action": {"type": "string", "enum": actions}},
+                "required": ["action"],
+            },
+        }
+        data._active_tool_schemas = [{"type": "function", "function": schema}]
+        assert asyncio.run(loop._handle_generating_state(data, {})) == AgentState.PROCESSING_TOOLS
+    assert data.extra_fields["restoration_stop_allowed"] == [False, False, True]
+    assert data.extra_fields["trace"] == 1
+    assert enums == [["scunet"], ["scunet"], ["scunet", "stop"]]

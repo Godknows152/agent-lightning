@@ -761,20 +761,6 @@ class AgentLoopWorker:
         did_phase_preload = False
         keep_restoration_models_loaded = False
         tool_config_path = config.multi_turn.tool_config_path if config.multi_turn else None
-        if tool_config_path:
-            try:
-                from verl.tools.restoration_tool import (
-                    keep_restoration_models_loaded_between_sampling_steps,
-                    preload_restoration_models_for_sampling,
-                )
-
-                resolved_tool_config_path = resolve_config_path(tool_config_path)
-                did_phase_preload = preload_restoration_models_for_sampling(resolved_tool_config_path)
-                keep_restoration_models_loaded = keep_restoration_models_loaded_between_sampling_steps(
-                    resolved_tool_config_path
-                )
-            except Exception as e:
-                logger.warning(f"Phase-managed preload skipped due to error: {e}")
         sampling_params = dict(
             temperature=config.temperature,
             top_p=config.top_p,
@@ -850,8 +836,20 @@ class AgentLoopWorker:
         else:
             phase_coordinator = None
 
+        tasks = []
         try:
-            tasks = []
+            if tool_config_path:
+                from verl.tools.restoration_tool import (
+                    drain_restoration_requests,
+                    keep_restoration_models_loaded_between_sampling_steps,
+                    preload_restoration_models_for_sampling,
+                    unload_restoration_models_after_sampling,
+                )
+
+                path = resolve_config_path(tool_config_path)
+                did_phase_preload = True  # Also clean up partially initialized replicas.
+                did_phase_preload = preload_restoration_models_for_sampling(path)
+                keep_restoration_models_loaded = keep_restoration_models_loaded_between_sampling_steps(path)
             for i in range(len(batch)):
                 trace_this_sample = i in traced_indices
                 kwargs = {k: v[i] for k, v in batch.non_tensor_batch.items()}
@@ -876,11 +874,13 @@ class AgentLoopWorker:
         finally:
             if did_phase_preload and not keep_restoration_models_loaded:
                 try:
-                    from verl.tools.restoration_tool import unload_restoration_models_after_sampling
-
+                    for task in tasks:
+                        if not task.done():
+                            task.cancel()
+                    await asyncio.gather(*tasks, return_exceptions=True)
+                    await drain_restoration_requests()
+                finally:
                     unload_restoration_models_after_sampling()
-                except Exception as e:
-                    logger.warning(f"Phase-managed unload skipped due to error: {e}")
 
     async def _run_agent_loop(
         self,
@@ -982,10 +982,23 @@ class AgentLoopWorker:
         if response_mask_output["input_ids"].dim() == 1:
             response_mask_output["input_ids"] = response_mask_output["input_ids"].unsqueeze(0)
 
+        if "restoration_turn_contexts" in output.extra_fields and getattr(
+            self.rollout_config, "calculate_log_probs", False
+        ):
+            if (
+                output.response_logprobs is None
+                or len(output.response_logprobs) != len(output.response_ids)
+                or len(output.response_mask) != len(output.response_ids)
+                or len(output.response_ids) > self.rollout_config.response_length
+            ):
+                raise ValueError("Restoration logprobs, mask and token IDs must align before padding")
+
         response_logprobs = None
         if output.response_logprobs is not None:
             pad_size = self.rollout_config.response_length - len(output.response_logprobs)
-            response_logprobs = torch.tensor(output.response_logprobs + [0.0] * pad_size).unsqueeze(0)
+            response_logprobs = torch.tensor(
+                output.response_logprobs + [0.0] * pad_size, dtype=torch.float32
+            ).unsqueeze(0)
 
         response_mask = response_mask_output["input_ids"] * response_output["attention_mask"]
         attention_mask = torch.cat([prompt_output["attention_mask"], response_output["attention_mask"]], dim=1)
@@ -1018,7 +1031,11 @@ class AgentLoopWorker:
 
             routed_experts[:, start_pos:end_pos] = experts_tensor.unsqueeze(0)
 
-        multi_modal_inputs = self._compute_multi_modal_inputs(output, input_ids)
+        contexts = output.extra_fields.get("restoration_turn_contexts")
+        if contexts is not None:
+            multi_modal_inputs = self._prepare_restoration_contexts(output, contexts)
+        else:
+            multi_modal_inputs = self._compute_multi_modal_inputs(output, input_ids)
         position_ids = self._compute_position_ids(input_ids, attention_mask, multi_modal_inputs)
         await self._compute_score(
             output,
@@ -1072,6 +1089,51 @@ class AgentLoopWorker:
             metrics=output.metrics,
             extra_fields=output.extra_fields,
         )
+
+    def _prepare_restoration_contexts(self, output, contexts):
+        """Process the actual single-image prompt of each generation, without retokenizing its text."""
+        from verl.workers.rollout.utils import qwen2_5_vl_dedup_image_tokens
+
+        if not contexts or self.processor is None:
+            raise ValueError("Missing restoration generation contexts or processor")
+        image_token = self.processor.image_token_id
+        processor = self.processor.image_processor
+        for turn in contexts:
+            prompt = turn["prompt_ids"]
+            start = turn["response_offset"]
+            if prompt != output.prompt_ids + output.response_ids[:start]:
+                raise ValueError("Restoration prompt differs from the recorded rollout prefix")
+            mm = dict(processor(images=[turn.pop("image")], return_tensors="pt"))
+            grid = mm["image_grid_thw"]
+            n_image = int(grid.prod()) // processor.merge_size**2
+            # vLLM collapses the previous image slot and expands it using the *current* grid.
+            tokens = qwen2_5_vl_dedup_image_tokens(prompt, self.processor)
+            if tokens.count(image_token) != 1 or n_image <= 0:
+                raise ValueError("Expected a single Qwen image placeholder in the restoration prompt")
+            slot = tokens.index(image_token)
+            prompt = tokens[:slot] + [image_token] * n_image + tokens[slot + 1 :]
+            if turn is contexts[0] and prompt != output.prompt_ids:
+                raise ValueError("Initial image grid does not match rollout prompt")
+            retained = len(output.response_ids) - start
+            if retained < 0:
+                raise ValueError("Restoration response starts beyond the retained trajectory")
+            answer = turn["response_ids"][:retained]
+            if answer != output.response_ids[start : start + len(answer)]:
+                raise ValueError("Restoration answer differs from sampled IDs")
+            sampled = turn.pop("sampled_logprobs", None)
+            if sampled is not None or getattr(self.rollout_config, "calculate_log_probs", False):
+                if sampled is None or sampled[:retained] != output.response_logprobs[start : start + len(answer)]:
+                    raise ValueError("Restoration logprobs differ from the retained turn sample")
+            ids = torch.tensor([prompt + answer], dtype=torch.long)
+            mm["mm_token_type_ids"] = ids.eq(image_token).long()
+            positions = self._compute_position_ids(ids, torch.ones_like(ids), mm)
+            turn.update(input_ids=ids[0], position_ids=positions[0], multi_modal_inputs=mm, response_length=len(answer))
+            del turn["prompt_ids"], turn["response_ids"]
+        # Legacy per-trajectory fields are used for accounting and optional first-turn teacher forcing only.
+        first = dict(contexts[0]["multi_modal_inputs"])
+        first["images_seqlens"] = first["image_grid_thw"].prod(-1)
+        first["mm_token_type_ids"] = True
+        return first
 
     def _compute_multi_modal_inputs(self, output, input_ids) -> dict[str, torch.Tensor]:
         """Compute multi-modal inputs with image and video."""
