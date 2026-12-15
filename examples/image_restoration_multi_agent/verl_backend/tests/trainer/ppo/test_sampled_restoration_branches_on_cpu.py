@@ -80,3 +80,28 @@ def test_missing_or_ambiguous_decision_has_no_actor_nodes(qwen, thinking, xml, a
     result = locate_restoration_action_branches(qwen, context_ids=[1], assistant_turn_ids=turn, legal_actions=actions)
     assert result["status"] == expected
     assert result["sites"] == []
+
+
+@pytest.mark.parametrize('name,action', [('RIDCP','ridcp'), ('Real-ESRGAN','real_esrgan'),
+                                        ('RealESRGAN','real_esrgan'), ('LightenDiffusion','lightdiff')])
+def test_multi_surface_priority(qwen, name, action):
+    text = f'<think>{name} or {action}</think>' + tool_call(action)
+    ids = qwen.encode(text, add_special_tokens=False)
+    result = locate_restoration_action_branches(qwen, context_ids=[1], assistant_turn_ids=ids,
+                                               multi_surface=True, xml_fallback=True)
+    assert result['status'] == 'matched' and len(result['sites']) == 2
+    for site in result['sites']:
+        assert len(site['paths']) == 17 and action in site['paths']
+        assert site['span'][1] <= text.index('</think>')
+        assert all(ids[n['position']] in n['token_ids'] for n in site['nodes'])
+
+
+def test_xml_fallback_guard(qwen):
+    def locate(xml):
+        ids = qwen.encode('<think>Try another tool.</think>' + xml, add_special_tokens=False)
+        return locate_restoration_action_branches(qwen, context_ids=[1], assistant_turn_ids=ids,
+                                                 legal_actions=['ridcp', 'kanet'], multi_surface=True, xml_fallback=True)
+    r = locate(tool_call('ridcp') + '<|im_end|>')
+    assert not r['written'] and r['status'] == 'xml_fallback' and len(r['sites']) == 1
+    for bad in [tool_call('stop'), tool_call('ridcp') * 2, tool_call('kanet') + 'junk']:
+        assert not locate(bad)['sites']

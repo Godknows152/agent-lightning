@@ -1563,6 +1563,11 @@ class RayPPOTrainer:
         # Each tuple holds the response offset and aligned sites of a single generated turn.
         samples = []
         expected = written = matched = failed_mentions = 0
+        trainer_cfg = getattr(getattr(self, 'config', None), 'trainer', {})
+        multi_surface = not full_actions and trainer_cfg.get('restoration_multi_surface', False)
+        xml_fallback = not full_actions and trainer_cfg.get('restoration_xml_fallback', False)
+        options = dict(multi_surface=multi_surface, xml_fallback=xml_fallback) if multi_surface or xml_fallback else {}
+        alias_only = 0
         status_counts: dict[str, int] = {}
         for i in range(bsz):
             prompt_len = int(attention_mask[i, :prompt_width].sum().item())
@@ -1599,6 +1604,7 @@ class RayPPOTrainer:
                     context_ids=prompt_ids if not start else ids[:start],
                     assistant_turn_ids=ids[start:end],
                     legal_actions=actions,
+                    **options,
                 )
                 expected += 1
                 written += int(alignment["written"])
@@ -1606,6 +1612,7 @@ class RayPPOTrainer:
                 status = str(alignment["status"])
                 status_counts[status] = status_counts.get(status, 0) + 1
                 if alignment["sites"]:
+                    alias_only += int(all(site.get('alias') for site in alignment['sites']))
                     turns.append((start, alignment["sites"]))
                     matched += 1
                 if full_actions:
@@ -1676,7 +1683,9 @@ class RayPPOTrainer:
             "actor/decision_branch_entropy_written_turns": float(written),
             "actor/decision_branch_entropy_matched_turns": float(matched),
             "actor/decision_branch_entropy_written_turn_rate": written / max(expected, 1),
-            "actor/decision_branch_entropy_matched_given_written_rate": matched / max(written, 1),
+            "actor/decision_branch_entropy_matched_given_written_rate": (matched - status_counts.get('xml_fallback', 0)) / max(written, 1),
+            "actor/decision_branch_entropy_alias_only_turns": float(alias_only),
+            "actor/decision_branch_entropy_xml_fallback_turns": float(status_counts.get('xml_fallback', 0)),
             "actor/decision_branch_entropy_matched_turn_rate": matched / max(expected, 1),
             "actor/decision_branch_entropy_aligned_mentions": float(len(all_sites)),
             "actor/decision_branch_entropy_failed_mentions": float(failed_mentions),

@@ -22,7 +22,7 @@ from collections.abc import Mapping, Sequence
 
 import torch
 
-from .restoration_action_text import inspect_restoration_turn
+from .restoration_action_text import DISPLAY_NAMES, inspect_restoration_turn
 
 # Legal action choices as they appear in the canonical tool schema.
 RESTORATION_ACTIONS: tuple[str, ...] = (
@@ -112,6 +112,8 @@ def locate_restoration_action_branches(
     context_ids: Sequence[int],
     assistant_turn_ids: Sequence[int],
     legal_actions: Sequence[str] = ALL_TURN_RESTORATION_ACTIONS,
+    multi_surface: bool = False,
+    xml_fallback: bool = False,
 ) -> dict[str, object]:
     """Align every whole-name mention of this turn's XML action on the sampled token path.
 
@@ -133,7 +135,7 @@ def locate_restoration_action_branches(
         return tokenizer.decode(list(ids), skip_special_tokens=False, clean_up_tokenization_spaces=False)
 
     text = decode(turn_token_ids)
-    inspected = inspect_restoration_turn(text, actions)
+    inspected = inspect_restoration_turn(text, actions, multi_surface=multi_surface, xml_fallback=xml_fallback)
     if inspected.action is not None:
         result["action"] = inspected.action
     if not inspected.spans or inspected.action is None:
@@ -141,15 +143,25 @@ def locate_restoration_action_branches(
     sites = []
     failures = []
     for span in inspected.spans:
-        site = _align_mention(tokenizer, turn_token_ids, text, span, inspected.action, actions)
+        observed = text[slice(*span)]
+        if multi_surface and observed != inspected.action:
+            # Exactly one spelling per legal action; preserve the sampled spelling and token path.
+            surfaces = {a: DISPLAY_NAMES.get(a, a) for a in actions}
+            surfaces[inspected.action] = observed
+            site = _align_mention(tokenizer, turn_token_ids, text, span, observed, list(surfaces.values()))
+            if site['status'] == 'matched':
+                site['paths'] = {a: site['paths'][v] for a, v in surfaces.items()}
+                site['alias'] = True
+        else:
+            site = _align_mention(tokenizer, turn_token_ids, text, span, inspected.action, actions)
         if site["status"] == "matched":
             sites.append(site)
         else:
             failures.append(site["status"])
     return {
         **result,
-        "written": True,
-        "status": "matched" if sites else failures[0],
+        "written": inspected.status != 'xml_fallback',
+        "status": ('xml_fallback' if inspected.status == 'xml_fallback' else 'matched') if sites else failures[0],
         "sites": sites,
         "failed_mentions": len(failures),
     }
