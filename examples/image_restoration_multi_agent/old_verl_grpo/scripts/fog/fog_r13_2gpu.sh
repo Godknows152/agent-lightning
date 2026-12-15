@@ -66,7 +66,8 @@ export RAY_ACCEL_ENV_VAR_OVERRIDE_ON_ZERO=0
 export RESTORATION_DISABLE_CUDNN=0
 export TURBO_RAIN_XFORMERS_OVERLAY="/tmp/a800-xformers-torch210"
 export MSLK_PYTHON_ONLY=1
-export PYTORCH_ALLOC_CONF="pinned_use_cuda_host_register:True,pinned_num_register_threads:8,pinned_use_background_threads:True"
+# Use PyTorch's default pinned allocator, including when the legacy alias is inherited.
+unset PYTORCH_ALLOC_CONF PYTORCH_CUDA_ALLOC_CONF
 export SWANLAB_MODE=cloud
 export SWANLAB_LOG_DIR="${OUTPUT_DIR}/swanlab"
 export VERL_LOG_DIR="${LOG_DIR}"
