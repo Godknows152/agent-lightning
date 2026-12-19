@@ -1374,6 +1374,9 @@ class FSDPEngineWithLMHead(FSDPEngine):
         micro_batch: TensorDict,
         model_logits: torch.Tensor,
         standard_log_probs: torch.Tensor,
+        *,
+        grad_output: dict | None = None,
+        replay_labels: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Compute differentiable legal-token entropy at sampled trie branches."""
 
@@ -1393,6 +1396,10 @@ class FSDPEngineWithLMHead(FSDPEngine):
         zero = standard_log_probs.values().sum() * 0.0
         output_shape = (batch_size, max_turns, max_nodes)
         empty = zero.expand(output_shape)
+        if grad_output is not None:
+            # One winner per turn; disjoint turns sum cleanly across replay buckets.
+            grad_output["branch_logit_moments"] = zero.detach().new_zeros((*output_shape, 3), dtype=torch.float32)
+            grad_output["branch_logit_positions"] = response_indices.masked_fill(~found, 0).long()
         if not found.any():
             return empty, empty.clone(), empty.clone(), found
 
@@ -1415,6 +1422,15 @@ class FSDPEngineWithLMHead(FSDPEngine):
         candidate_counts = selected_candidate_mask.sum(dim=-1).clamp(min=2)
         normalized_entropy = raw_entropy / candidate_counts.float().log()
         legal_mass = (log_normalizer.squeeze(-1) - torch.logsumexp(branch_logits.float(), dim=-1)).exp()
+        if grad_output is not None:
+            from verl.workers.utils.branch_grad import logit_moments
+
+            if replay_labels is None:
+                raise ValueError("Decision gradient diagnostics require compact restoration replay labels")
+            grad_output["branch_logit_moments"][found] = logit_moments(
+                probabilities, log_probabilities, raw_entropy, candidate_counts, legal_mass,
+                selected_candidate_ids, selected_candidate_mask, replay_labels[prediction_indices],
+            )
 
         def scatter(values: torch.Tensor) -> torch.Tensor:
             return empty.clone().index_put((sample_indices, turn_indices, node_indices), values)
@@ -1781,8 +1797,13 @@ class FSDPEngineWithLMHead(FSDPEngine):
                 model_output["decision_action_normalized_entropy"] = normalized_action_entropy
             elif "decision_branch_candidate_token_ids" in micro_batch:
                 with replay_timer("branch_entropy"):
+                    monitor = tu.get_non_tensor_data(micro_batch, "decision_branch_grad_monitor", False)
                     branch_entropy, normalized_branch_entropy, branch_legal_mass, selected = (
-                        self._compute_decision_branch_entropies(micro_batch, decision_logits, model_output["log_probs"])
+                        self._compute_decision_branch_entropies(
+                            micro_batch, decision_logits, model_output["log_probs"],
+                            grad_output=model_output if monitor else None,
+                            replay_labels=restoration.labels if restoration is not None else None,
+                        )
                     )
                 model_output["decision_branch_selected"] = selected
                 model_output["decision_branch_entropy"] = branch_entropy

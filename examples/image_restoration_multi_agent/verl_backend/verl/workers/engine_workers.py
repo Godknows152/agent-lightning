@@ -319,6 +319,10 @@ class TrainingWorker(Worker, DistProfilerExtension):
                                 if isinstance(val[0], Metric)
                                 else list(chain.from_iterable(val))
                             )
+                    if "_branch_h2" in output:
+                        from verl.workers.utils.branch_grad import finalize_gradient_metrics
+
+                        finalize_gradient_metrics(output)
                     append_to_dict(metrics, output)
 
                 output = tu.get_tensordict(tensor_dict={}, non_tensor_dict={"metrics": metrics}).cpu()

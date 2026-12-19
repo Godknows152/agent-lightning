@@ -175,3 +175,70 @@ def test_engine_dispatch(monkeypatch):
     out = impl.FSDPEngine.forward_backward_batch(engine, sample(), actor("bypass_mode"))
     assert len(out["loss"]) == 1 and weight.grad.isfinite().all()
     assert out["model_output"]["log_probs"].values().numel() == 8
+
+
+@pytest.mark.parametrize("coeff", [0.0, 0.0005])
+def test_branch_grad_monitor(monkeypatch, coeff):
+    from verl.workers.utils.branch_grad import finalize_gradient_metrics
+
+    monkeypatch.setattr(impl, "get_device_id", lambda: "cpu")
+    monkeypatch.setattr(impl, "get_device_name", lambda: "cpu")
+    torch.manual_seed(17)
+    weight = (torch.randn(7, 7) * 0.2).requires_grad_()
+    engine = model_engine(weight)
+    td = sample()
+    tu.assign_non_tensor(td, decision_point_branch_entropy_coeff=coeff)
+    fn = actor("bypass_mode")
+    loss, _ = engine.forward_step(td.copy(), fn, False)
+    loss.backward()
+    grad = weight.grad.clone()
+    weight.grad = None
+    tu.assign_non_tensor(td, decision_branch_grad_monitor=True)
+    result = run_buckets(engine, td, fn, False, 6, 2, "cpu")
+    torch.testing.assert_close(weight.grad, grad, atol=1e-7, rtol=1e-6)
+    metrics = {k: v.values[0] for k, v in result["metrics"].items() if k.startswith("_branch")}
+    finalize_gradient_metrics(metrics)
+    assert metrics["actor/branch_logit_grad_norm"] > 0
+    assert metrics["actor/branch_logit_grad_norm_weighted"] == pytest.approx(
+        coeff * metrics["actor/branch_logit_grad_norm"]
+    )
+    assert metrics["actor/branch_pg_logit_grad_cosine_valid"] == 1
+    assert abs(metrics["actor/branch_pg_logit_grad_cosine"]) <= 1.000001
+
+
+def test_branch_logit_moments_match_projected_autograd():
+    from verl.workers.utils.branch_grad import logit_moments
+
+    logits = torch.tensor([[0.1, 1.0, 0.7, -0.3], [-0.5, 0.2, 0.9, 0.0]], requires_grad=True)
+    ids = torch.tensor([[1, 3, 0], [2, 0, 1]])
+    mask = torch.tensor([[True, True, False], [True, True, True]])
+    labels = torch.tensor([1, 3])  # sampled token inside/outside the legal set
+    legal = logits.gather(1, ids).masked_fill(~mask, -torch.inf)
+    p = legal.softmax(-1)
+    log_p = legal.log_softmax(-1).masked_fill(~mask, 0.0)
+    h = -(p * log_p).sum(-1)
+    count = mask.sum(-1)
+    mass = logits.softmax(-1).gather(1, ids).masked_fill(~mask, 0.0).sum(-1)
+    got = logit_moments(p, log_p, h, count, mass, ids, mask, labels)
+    assert not got.requires_grad
+    branch = torch.autograd.grad(-(h / count.float().log()).sum(), logits)[0]
+    score = torch.autograd.grad(logits.log_softmax(-1).gather(1, labels[:, None]).sum(), logits)[0]
+    score = score.gather(1, ids).masked_fill(~mask, 0.0)
+    branch = branch.gather(1, ids).masked_fill(~mask, 0.0)
+    torch.testing.assert_close(got, torch.stack([branch**2, score**2, branch * score], -1).sum(1))
+
+
+def test_branch_monitor_empty_rank(monkeypatch):
+    from verl.workers.utils.branch_grad import finalize_gradient_metrics
+
+    monkeypatch.setattr(impl, "get_device_id", lambda: "cpu")
+    monkeypatch.setattr(impl, "get_device_name", lambda: "cpu")
+    td = sample()
+    td["decision_branch_found"].zero_()
+    tu.assign_non_tensor(td, decision_branch_grad_monitor=True, batch_num_branch_trajectories=0)
+    engine = model_engine(torch.randn(7, 7, requires_grad=True))
+    result = run_buckets(engine, td, actor("bypass_mode"), False, 6, 2, "cpu")
+    metrics = {k: v.values[0] for k, v in result["metrics"].items() if k.startswith("_branch")}
+    finalize_gradient_metrics(metrics)
+    assert metrics["actor/branch_pg_logit_grad_cosine_valid"] == 0
+    assert all(value == 0.0 for value in metrics.values())

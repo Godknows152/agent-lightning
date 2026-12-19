@@ -120,7 +120,8 @@ def ppo_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None)
                 "current-policy decision action-sequence entropies are required when "
                 "decision_point_entropy_coeff is positive"
             )
-    branch_entropy_enabled = branch_entropy_coeff > 0.0
+    monitor = tu.get_non_tensor_data(data, "decision_branch_grad_monitor", False)
+    branch_entropy_enabled = branch_entropy_coeff > 0.0 or monitor
     batch_num_branch_trajectories = None
     if branch_entropy_enabled:
         if "decision_branch_found" not in data:
@@ -155,15 +156,15 @@ def ppo_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None)
     loss_mode = config.policy_loss.get("loss_mode", "vanilla")
 
     policy_loss_fn = get_policy_loss_fn(loss_mode)
-    pg_loss, pg_metrics = policy_loss_fn(
+    pg_kwargs = dict(
         old_log_prob=old_log_prob,
-        log_prob=log_prob,
         advantages=advantages,
         response_mask=response_mask,
         loss_agg_mode=loss_agg_mode,
         config=config,
         rollout_is_weights=rollout_is_weights,
     )
+    pg_loss, pg_metrics = policy_loss_fn(log_prob=log_prob, **pg_kwargs)
 
     # AggregationType.MEAN for pg metrics: assumes policy_loss_fn normalizes by local_bsz/local_tokens
     # Ex: in compute_policy_loss_vanilla, pg_metrics are pg_clipfrac, ppo_kl, pg_clipfrac_lower
@@ -214,7 +215,21 @@ def ppo_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None)
         per_trajectory = per_turn.sum(dim=-1) / valid_turn_counts.clamp(min=1)
         normalized_branch_entropy = per_trajectory[valid_branch_trajectories].sum() / max(denominator, 1)
         normalized_branch_entropy = normalized_branch_entropy * config.global_batch_info["dp_size"]
-        policy_loss -= branch_entropy_coeff * normalized_branch_entropy
+        if branch_entropy_coeff > 0:
+            policy_loss -= branch_entropy_coeff * normalized_branch_entropy
+        if monitor and replay_rows is None:
+            from verl.workers.utils.branch_grad import gradient_metrics
+
+            # In bucketed training only the final detached whole-batch pass reports metrics.
+            # Differentiate the clipped PG surrogate on a fresh leaf, never the FSDP graph.
+            with torch.enable_grad():
+                probe = log_prob.detach().requires_grad_(True)
+                probe_loss, _ = policy_loss_fn(log_prob=probe, **pg_kwargs)
+                (pg_derivative,) = torch.autograd.grad(probe_loss, probe)
+            metrics.update(gradient_metrics(
+                model_output, pg_derivative, turn_node_counts, valid_turn_counts, denominator,
+                config.global_batch_info["dp_size"], branch_entropy_coeff,
+            ))
         metrics["actor/decision_point_branch_entropy_normalized"] = Metric(
             value=normalized_branch_entropy, aggregation=metric_aggregation
         )
