@@ -41,6 +41,7 @@ from verl.single_controller.ray.base import create_colocated_worker_cls
 from verl.trainer.config import AlgoConfig
 from verl.trainer.distillation.losses import is_distillation_enabled
 from verl.trainer.ppo import core_algos
+from verl.trainer.ppo.branch_schedule import BranchEntropySchedule
 from verl.trainer.ppo.core_algos import AdvantageEstimator, agg_loss
 from verl.trainer.ppo.metric_utils import (
     apply_restoration_action_rarity_reward,
@@ -59,6 +60,7 @@ from verl.trainer.ppo.restoration_action_entropy import (
     locate_restoration_action_branches,
     tokenize_action_surfaces,
 )
+from verl.trainer.ppo.restoration_behavior import compute_restoration_behavior_metrics
 from verl.trainer.ppo.reward import extract_reward
 from verl.trainer.ppo.utils import (
     Role,
@@ -461,6 +463,13 @@ class RayPPOTrainer:
             total_training_steps = self.config.trainer.total_training_steps
 
         self.total_training_steps = total_training_steps
+        schedule = self.config.trainer.get("branch_entropy_schedule")
+        self.branch_schedule = BranchEntropySchedule(**schedule) if schedule is not None else None
+        if self.branch_schedule is not None:
+            if self.branch_schedule.max_coeff != self.config.actor_rollout_ref.actor.decision_point_branch_entropy_coeff:
+                raise ValueError("Branch schedule peak must match actor decision_point_branch_entropy_coeff")
+            self.branch_schedule.at(0, total_training_steps)
+            print(f"Branch entropy schedule: {self.branch_schedule}")
         print(f"Total training steps: {self.total_training_steps}")
 
         try:
@@ -1695,11 +1704,6 @@ class RayPPOTrainer:
             metrics[f"actor/decision_branch_entropy_status/{status}"] = float(count)
         return data, metrics
 
-    def _get_branch_entropy_coeff(self) -> float:
-        """Return the fixed trie-branch entropy coefficient from actor config."""
-
-        return float(self.config.actor_rollout_ref.actor.decision_point_branch_entropy_coeff)
-
     def _update_actor(self, batch: DataProto) -> DataProto:
         rollout_config = self.config.actor_rollout_ref.rollout
         batch.meta_info["multi_turn"] = rollout_config.multi_turn.enable
@@ -1730,6 +1734,7 @@ class RayPPOTrainer:
             batch_td,
             calculate_entropy=calculate_entropy,
             decision_point_branch_entropy_coeff=float(branch_entropy_coeff),
+            decision_branch_grad_monitor=self.branch_schedule is not None,
             decision_point_entropy_candidate_micro_batch_size=(
                 self.config.actor_rollout_ref.actor.decision_point_entropy_candidate_micro_batch_size
             ),
@@ -2084,7 +2089,11 @@ class RayPPOTrainer:
                         # Still in critic warmup, only update weights to wake up rollout replicas.
                         self.checkpoint_manager.update_weights(self.global_steps)
                     else:
-                        branch_entropy_coeff = self._get_branch_entropy_coeff()
+                        branch_entropy_coeff = float(self.config.actor_rollout_ref.actor.decision_point_branch_entropy_coeff)
+                        if self.branch_schedule is not None:
+                            branch_entropy_coeff, phase = self.branch_schedule.at(self.global_steps, self.total_training_steps)
+                            metrics["actor/branch_schedule_phase"] = phase
+                            metrics["actor/branch_schedule_progress"] = self.global_steps / self.total_training_steps
                         batch.meta_info["decision_point_branch_entropy_coeff"] = branch_entropy_coeff
                         metrics["actor/decision_point_branch_entropy_coeff"] = branch_entropy_coeff
 
@@ -2095,7 +2104,7 @@ class RayPPOTrainer:
                             metrics["actor/decision_point_found_rate"] = _dp_found_rate
 
                         # Build sampled-path trie branch nodes for the restoration action entropy term.
-                        if branch_entropy_coeff > 0.0:
+                        if branch_entropy_coeff > 0.0 or self.branch_schedule is not None:
                             with marked_timer("branch_metadata", timing_raw, color="blue"):
                                 decision_metadata, decision_metrics = self._compute_decision_branch_entropy_metadata(
                                     batch
@@ -2184,6 +2193,8 @@ class RayPPOTrainer:
                 # collect metrics
                 metrics.update(compute_data_metrics(batch=batch, use_critic=self.use_critic))
                 metrics.update(compute_restoration_action_entropy_metrics(batch=batch))
+                if self.branch_schedule is not None:
+                    metrics.update(compute_restoration_behavior_metrics(batch=batch))
                 metrics.update(compute_rollout_metrics(batch=batch))
                 if self.config.trainer.get("enable_penalty_logging", True):
                     metrics.update(compute_restoration_penalty_metrics(batch=batch))
