@@ -551,12 +551,17 @@ class FSDPEngine(BaseEngine):
             # - critic: None
             # - ref: CPUOffload(offload_params=True)
 
-            # We force reference policy to use CPUOffload to save memory.
+            # Opt in to moving whole reference shards at eval boundaries when
+            # native FSDP offload fails to pin CPU shards during lazy init.
             # We force turn off CPUOffload for actor because it causes incorrect results when using grad accumulation
             cpu_offload = None
             if self.engine_config.forward_only:
-                cpu_offload = CPUOffload(offload_params=True)
-                self._is_offload_param = False
+                if os.getenv("VERL_FSDP_MANUAL_REF_OFFLOAD") == "1":
+                    self._is_offload_param = True
+                    logger.warning("Using manual FSDP reference offload at eval boundaries")
+                else:
+                    cpu_offload = CPUOffload(offload_params=True)
+                    self._is_offload_param = False
                 self._is_offload_optimizer = False
 
             module = FSDP(
@@ -901,8 +906,8 @@ class FSDPEngine(BaseEngine):
         """
         super().to(device=device, model=model, optimizer=optimizer, grad=grad)
 
-        if self.engine_config.forward_only:
-            # force cpu_offload
+        if self.engine_config.forward_only and not self._is_offload_param:
+            # Native FSDP offload owns device placement.
             return
 
         device_name = get_device_name()
