@@ -325,6 +325,10 @@ class TrainingWorker(Worker, DistProfilerExtension):
                         finalize_gradient_metrics(output)
                     append_to_dict(metrics, output)
 
+                if "_branch_positive_count" in metrics:
+                    from verl.workers.utils.branch_weight import finalize_weight_metrics
+
+                    finalize_weight_metrics(metrics)
                 output = tu.get_tensordict(tensor_dict={}, non_tensor_dict={"metrics": metrics}).cpu()
             else:
                 output = None

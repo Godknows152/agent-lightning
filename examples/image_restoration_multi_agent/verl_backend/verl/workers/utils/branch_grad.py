@@ -16,12 +16,17 @@ def logit_moments(probs, log_probs, entropy, counts, mass, ids, mask, labels):
 
 
 @torch.no_grad()
-def gradient_metrics(output, pg_derivative, node_counts, turn_counts, denominator, dp_size, coeff):
+def gradient_metrics(
+    output, pg_derivative, node_counts, turn_counts, denominator, dp_size, coeff, trajectory_weights=None
+):
     """Apply exact turn and trajectory weights and remove worker-local DP loss scaling."""
     moments = output.pop("branch_logit_moments")
     pos = output.pop("branch_logit_positions")
     pg = pg_derivative.float().gather(1, pos.flatten(1)).view_as(pos) / dp_size
     scale = 1.0 / (node_counts.clamp_min(1).float() * turn_counts[:, None].clamp_min(1) * max(denominator, 1))
+    if trajectory_weights is not None:
+        # Rows are original trajectories, not replay buckets. Only the entropy gradient is reweighted.
+        scale = scale * trajectory_weights[:, None]
     scale = scale[..., None]
     # Metric.SUM sums over microbatches but averages across DP ranks.
     h2 = (moments[..., 0] * scale.square()).sum() * dp_size

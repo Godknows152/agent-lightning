@@ -206,6 +206,31 @@ def test_branch_grad_monitor(monkeypatch, coeff):
     assert abs(metrics["actor/branch_pg_logit_grad_cosine"]) <= 1.000001
 
 
+@pytest.mark.parametrize("advantage, expected_scale", [(-0.4, 0.4), (0.8, 0.0)])
+def test_branch_grad_monitor_uses_original_trajectory_weight(monkeypatch, advantage, expected_scale):
+    monkeypatch.setattr(impl, "get_device_id", lambda: "cpu")
+    monkeypatch.setattr(impl, "get_device_name", lambda: "cpu")
+    weight = torch.randn(7, 7, generator=torch.Generator().manual_seed(17)).requires_grad_()
+    engine = model_engine(weight)
+    td = sample()
+    # Only trajectory 0 has branch nodes, split across two buckets. Trajectory 1 has weight 1.
+    td["advantages"][0] = td["response_mask"][0] * advantage
+    tu.assign_non_tensor(td, decision_branch_grad_monitor=True)
+    fn = actor("bypass_mode")
+    _, reference = engine.forward_step(td.copy(), fn, False)
+    fn.keywords["config"].branch_entropy_negative_advantage_temperature = 1.0
+    result = run_buckets(engine, td, fn, False, 6, 2, "cpu")
+    for key, factor in {
+        "_branch_h2": expected_scale**2,
+        "_branch_weighted_h2": expected_scale**2,
+        "_branch_dot": expected_scale,
+        "_branch_pg2": 1.0,
+    }.items():
+        baseline = reference["metrics"][key].values[0]
+        assert baseline != 0
+        assert result["metrics"][key].values[0] == pytest.approx(baseline * factor)
+
+
 def test_branch_logit_moments_match_projected_autograd():
     from verl.workers.utils.branch_grad import logit_moments
 

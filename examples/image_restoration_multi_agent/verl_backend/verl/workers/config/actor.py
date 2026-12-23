@@ -175,6 +175,8 @@ class ActorConfig(BaseConfig):
     entropy_coeff: float = 0
     decision_point_entropy_coeff: float = 0.0
     decision_point_branch_entropy_coeff: float = 0.0
+    # None preserves fixed and time-scheduled branch entropy. R19 uses trajectory GRPO.
+    branch_entropy_negative_advantage_temperature: Optional[float] = None
     decision_point_entropy_candidate_micro_batch_size: int = 2
     tau_pos: float = 1.0
     tau_neg: float = 1.05
@@ -234,6 +236,9 @@ class ActorConfig(BaseConfig):
             raise ValueError("decision_point_entropy_coeff must be non-negative")
         if self.decision_point_branch_entropy_coeff < 0:
             raise ValueError("decision_point_branch_entropy_coeff must be non-negative")
+        temperature = self.branch_entropy_negative_advantage_temperature
+        if temperature is not None and (not math.isfinite(temperature) or temperature <= 0):
+            raise ValueError("branch_entropy_negative_advantage_temperature must be finite and positive")
         if self.decision_point_entropy_coeff > 0 and self.decision_point_branch_entropy_coeff > 0:
             raise ValueError(
                 "complete-sequence and trie-branch decision entropy regularizers cannot be enabled together"

@@ -25,6 +25,7 @@ from verl.utils.dataset.dataset_utils import DatasetPadMode
 from verl.utils.metric import AggregationType, Metric
 from verl.utils.torch_functional import masked_mean, masked_sum
 from verl.workers.config import ActorConfig, CriticConfig
+from verl.workers.utils.branch_weight import negative_advantage_weights, trajectory_advantages
 from verl.workers.utils.padding import no_padding_2_padding
 
 
@@ -215,8 +216,28 @@ def ppo_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None)
         per_trajectory = per_turn.sum(dim=-1) / valid_turn_counts.clamp(min=1)
         normalized_branch_entropy = per_trajectory[valid_branch_trajectories].sum() / max(denominator, 1)
         normalized_branch_entropy = normalized_branch_entropy * config.global_batch_info["dp_size"]
+        temperature = getattr(config, "branch_entropy_negative_advantage_temperature", None)
+        trajectory_weights = None
+        objective_entropy = normalized_branch_entropy
+        if temperature is not None:
+            # Replay leaves the full trajectory mask intact. Only branch_found is bucket-local.
+            scores = trajectory_advantages(advantages, response_mask)
+            trajectory_weights = negative_advantage_weights(scores, temperature)
+            scale = config.global_batch_info["dp_size"] / max(denominator, 1)
+            objective_entropy = (trajectory_weights * per_trajectory)[valid_branch_trajectories].sum() * scale
+            if replay_rows is None:
+                metrics["branch/weighted_entropy"] = Metric(value=objective_entropy, aggregation=metric_aggregation)
+                for sign, condition in (("positive", scores > 0), ("negative", scores < 0)):
+                    rows = condition & valid_branch_trajectories
+                    dp_size = config.global_batch_info["dp_size"]
+                    metrics[f"_branch_{sign}_sum"] = Metric(
+                        value=per_trajectory.detach()[rows].sum() * dp_size, aggregation=AggregationType.SUM
+                    )
+                    metrics[f"_branch_{sign}_count"] = Metric(
+                        value=rows.sum().float() * dp_size, aggregation=AggregationType.SUM
+                    )
         if branch_entropy_coeff > 0:
-            policy_loss -= branch_entropy_coeff * normalized_branch_entropy
+            policy_loss -= branch_entropy_coeff * objective_entropy
         if monitor and replay_rows is None:
             from verl.workers.utils.branch_grad import gradient_metrics
 
@@ -229,6 +250,7 @@ def ppo_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None)
             metrics.update(gradient_metrics(
                 model_output, pg_derivative, turn_node_counts, valid_turn_counts, denominator,
                 config.global_batch_info["dp_size"], branch_entropy_coeff,
+                trajectory_weights=trajectory_weights,
             ))
         metrics["actor/decision_point_branch_entropy_normalized"] = Metric(
             value=normalized_branch_entropy, aggregation=metric_aggregation
