@@ -14,6 +14,7 @@ from pathlib import Path
 import pyarrow.parquet as pq
 import yaml
 from batching import Batch
+from outcome import validate_outcome
 from hydra import compose, initialize_config_dir
 from PIL import Image
 from safetensors import safe_open
@@ -186,10 +187,7 @@ async def main(root, model, mode):
             {}, raw_prompt=messages, tools_kwargs=extra["tools_kwargs"], extra_info=extra, data_source="restoration"
         )
         summary = loop.summary
-        if output.extra_fields.get("tool_execution_error_penalty_applied") or summary.get("failed_tool_call_count"):
-            raise RuntimeError(
-                (extra["sample_id"], draw, summary, output.extra_fields.get("tool_execution_error_penalty_reason"))
-            )
+        invalid = validate_outcome(summary, output.extra_fields, (extra["sample_id"], draw))
         final = summary.get("final_image", original)
         with Image.open(final) as image:
             image.verify()
@@ -200,6 +198,7 @@ async def main(root, model, mode):
             original=original,
             final=final,
             calls=summary.get("restoration_step_count", 0),
+            invalid_actions=invalid,
             status=summary.get("termination_reason", "no_tool"),
             turns=server.turns,
             summary=summary,
