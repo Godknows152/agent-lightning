@@ -147,7 +147,7 @@ jobs:
               owner,
               repo,
               issue_number,
-              body: `⚠️ CI trigger ignored because the pull request has no \`ci-*\` labels (e.g. \`ci-apo\`, \`ci-calc-x\`). Add the desired labels and try \`/ci\` again.`
+              body: `⚠️ CI trigger ignored because the pull request has no \`ci-*\` labels (e.g. \`ci-image-restoration-multi-agent\`). Add the desired labels and try \`/ci\` again.`
             });
 
   watch:

@@ -26,6 +26,6 @@ jobs:
             const badgeAggregation = require('./scripts/badge_aggregation.js');
             const dependencies = [
               { workflow: 'tests-full.yml', label: 'tests-full', variants: ['legacy', 'stable'] },
-              { workflow: 'tests.yml', label: 'tests', variants: ['legacy', 'stable', 'Lint', 'documentation', 'JavaScript'] },
+              { workflow: 'tests.yml', label: 'tests', variants: ['legacy', 'stable', 'Lint'] },
             ];
             await badgeAggregation({ github, context, core, dependencies });

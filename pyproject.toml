@@ -329,9 +329,6 @@ include = [
   "agentlightning/**/*.yml",
   "agentlightning/**/*.poml",
 ]
-artifacts = [
-  "agentlightning/dashboard/**",
-]
 
 [tool.hatch.build.targets.sdist]
 exclude = [
@@ -339,13 +336,9 @@ exclude = [
   "/tests/**",
   "/docs/**",
   "/scripts/**",
-  "/dashboard/**",
-  "/docker/**",
+  "/evaluation/**",
   "/contrib/**",
   "/.github/**",
-]
-artifacts = [
-  "agentlightning/dashboard/**",
 ]
 
 [tool.pytest.ini_options]

@@ -52,7 +52,6 @@ jobs:
             --group langchain \
             --no-default-groups
         if: matrix.setup != 'fast'
-      # This pre-commit skips JavaScript on purpose.
       - name: Run pre-commit
         uses: pre-commit/action@v3.0.1
       - name: Check Python headers
@@ -70,62 +69,6 @@ jobs:
       - name: Run pyright (slow)
         run: uv run --locked --no-sync pyright -p pyrightconfig.json
         if: matrix.setup != 'fast'
-
-  lint-js:
-    name: Lint - JavaScript
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-node@v6
-        with:
-          node-version: '22'
-          cache: 'npm'
-          cache-dependency-path: dashboard/package-lock.json
-      - name: Install dependencies
-        run: cd dashboard && npm ci
-      - name: Run ESLint
-        run: cd dashboard && npm run eslint
-      - name: Run Prettier
-        run: cd dashboard && npm run prettier
-      - name: Run Stylelint
-        run: cd dashboard && npm run stylelint
-      - name: Run Typecheck
-        run: cd dashboard && npm run typecheck
-      - name: Verify build
-        run: cd dashboard && npm run build
-
-  docs:
-    name: Build documentation
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          fetch-depth: 0
-      - uses: actions/setup-python@v6
-        with:
-          python-version: '3.12'
-      - uses: astral-sh/setup-uv@v7
-        with:
-          enable-cache: true
-      - name: Sync dependencies
-        run: uv sync --frozen --no-default-groups --group dev
-      - name: Set source commit for docs
-        run: |
-          echo "SOURCE_COMMIT=${{ github.sha }}" >> $GITHUB_ENV
-      - name: Verify OpenAPI specification is up-to-date
-        run: |
-          uv run --locked --no-sync python scripts/export_openapi.py
-          git diff --exit-code docs/assets/store-openapi.json
-      - name: Build documentation
-        run: uv run --locked --no-sync mkdocs build --strict
-      - name: Upload docs artifact
-        uses: actions/upload-artifact@v6
-        with:
-          name: documentation-site
-          path: site/
-          compression-level: 6
 
   test:
     strategy:
@@ -197,42 +140,8 @@ jobs:
           path: requirements-freeze.txt
           compression-level: 0
 
-      - uses: actions/setup-node@v6
-        with:
-          node-version: '22'
-          cache: 'npm'
-          cache-dependency-path: dashboard/package-lock.json
-      - name: Install JavaScript dependencies
-        run: cd dashboard && npm ci
-      - name: Build dashboard
-        run: cd dashboard && npm run build
-
       - name: Run tests
         run: |
           uv run pytest -v --durations=0 tests -m "not mongo and not openai and not gpu and (${{ matrix.mark.pytest-mark }})"
         env:
           PYTEST_ADDOPTS: "--color=yes"
-
-  test-js:
-    name: Test (JavaScript)
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          fetch-depth: 0
-      - uses: actions/setup-node@v6
-        with:
-          node-version: '22'
-          cache: 'npm'
-          cache-dependency-path: dashboard/package-lock.json
-      - uses: astral-sh/setup-uv@v7
-        with:
-          enable-cache: true
-          python-version: '3.12'
-      - name: Sync Python dependencies
-        run: uv sync --frozen --no-default-groups --extra apo --group dev --group agents --group core-stable
-      - name: Install JavaScript dependencies
-        run: cd dashboard && npm ci
-      - name: Run vitest
-        run: cd dashboard && npm run vitest
