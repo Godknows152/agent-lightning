@@ -21,6 +21,7 @@ This trainer supports model-agonistic model initialization with huggingface
 import json
 import os
 import uuid
+import warnings
 from collections import defaultdict
 from copy import deepcopy
 from pprint import pprint
@@ -96,6 +97,31 @@ from verl.utils.torch_functional import masked_mean
 from verl.utils.tracking import ValidationGenerationsLogger
 from verl.workers.config import DistillationConfig, EngineConfig
 from verl.workers.utils.padding import left_right_2_no_padding, no_padding_2_padding
+
+
+def _validation_image_metrics(data_sources, sample_uids, image_rewards) -> dict[str, float]:
+    """Aggregate only complete restoration trajectories, independently of penalized scores."""
+    indices = [i for i, source in enumerate(data_sources) if source == "restoration"]
+    if not indices:
+        return {}
+    try:
+        values = [float(image_rewards[i]) for i in indices]
+        if not np.isfinite(values).all():
+            raise ValueError("non-finite image reward")
+    except (IndexError, TypeError, ValueError, OverflowError):
+        warnings.warn("Skipping val-image: incomplete or invalid pure_image_restoration_reward", stacklevel=2)
+        return {}
+
+    # The shared bootstrap resets NumPy's global RNG. Logging must not affect subsequent sampling.
+    rng_state = np.random.get_state()
+    try:
+        stats = process_validation_metrics(
+            ["restoration"] * len(indices), [sample_uids[i] for i in indices], {"pure_image_reward": values}
+        )
+    finally:
+        np.random.set_state(rng_state)
+    metrics = stats["restoration"]["pure_image_reward"]
+    return {f"val-image/restoration/pure_image_reward/{key}": value for key, value in metrics.items()}
 
 
 def _select_validation_turn_counts(non_tensor_batch: dict[str, Any]) -> tuple[np.ndarray | None, bool]:
@@ -748,6 +774,7 @@ class RayPPOTrainer:
         sample_outputs = []
         sample_gts = []
         sample_scores = []
+        image_rewards = []
         sample_turns = []
         sample_turns_are_tool_calls = True
         sample_uids = []
@@ -821,6 +848,8 @@ class RayPPOTrainer:
 
             scores = reward_tensor.sum(-1).cpu().tolist()
             sample_scores.extend(scores)
+            pure_rewards = test_batch.non_tensor_batch.get("pure_image_restoration_reward")
+            image_rewards.extend(pure_rewards if pure_rewards is not None else [None] * len(scores))
 
             reward_extra_infos_dict["reward"].extend(scores)
             for key, values in reward_extra_info.items():
@@ -860,6 +889,7 @@ class RayPPOTrainer:
             return {
                 "data_sources": data_source_lst,
                 "sample_uids": sample_uids,
+                "image_rewards": image_rewards,
                 "sample_turns": sample_turns,
                 "sample_turns_are_tool_calls": sample_turns_are_tool_calls,
                 "reward_extra_infos_dict": reward_extra_infos_dict,
@@ -871,6 +901,7 @@ class RayPPOTrainer:
             reward_extra_infos_dict,
             sample_turns,
             sample_turns_are_tool_calls=sample_turns_are_tool_calls,
+            image_rewards=image_rewards,
         )
 
     def _val_metrics_update(
@@ -881,6 +912,7 @@ class RayPPOTrainer:
         sample_turns,
         *,
         sample_turns_are_tool_calls=False,
+        image_rewards=None,
     ):
         data_src2var2metric2val = process_validation_metrics(data_sources, sample_uids, reward_extra_infos_dict)
         metric_dict = {}
@@ -900,6 +932,8 @@ class RayPPOTrainer:
                     pfx = f"{metric_sec}/{data_source}/{var_name}/{metric_name}"
                     metric_dict[pfx] = metric_val
 
+        if image_rewards is not None:
+            metric_dict.update(_validation_image_metrics(data_sources, sample_uids, image_rewards))
         metric_dict.update(
             _compute_validation_turn_metrics(
                 sample_turns,
@@ -934,6 +968,9 @@ class RayPPOTrainer:
 
         data_sources = np.concatenate(result_a["data_sources"] + result_b["data_sources"], axis=0)
         sample_uids = result_a["sample_uids"] + result_b["sample_uids"]
+        image_rewards = result_a.get("image_rewards", [None] * len(result_a["sample_uids"])) + result_b.get(
+            "image_rewards", [None] * len(result_b["sample_uids"])
+        )
         sample_turns = result_a["sample_turns"] + result_b["sample_turns"]
         sample_turns_are_tool_calls = result_a.get("sample_turns_are_tool_calls", False) and result_b.get(
             "sample_turns_are_tool_calls", False
@@ -952,6 +989,7 @@ class RayPPOTrainer:
             reward_extra_infos_dict,
             sample_turns,
             sample_turns_are_tool_calls=sample_turns_are_tool_calls,
+            image_rewards=image_rewards,
         )
 
     def init_workers(self):
