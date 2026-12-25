@@ -117,8 +117,8 @@ def config_for(dst):
 
 async def main(root, model, mode):
     width = int(os.environ.get("PAIR_WIDTH", "12"))
-    if not 1 <= width <= 48:
-        raise ValueError("PAIR_WIDTH must be 1..48")
+    if not 1 <= width <= 128:
+        raise ValueError("PAIR_WIDTH must be 1..128")
     dst = root / (mode if width == 1 else f"{mode}_b{width}")
     dst.mkdir(exist_ok=True)
     cfg = config_for(dst)
