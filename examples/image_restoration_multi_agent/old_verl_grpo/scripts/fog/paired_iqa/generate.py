@@ -151,7 +151,7 @@ async def main(root, model, mode):
             return
     hf = root / ("hf" + model[1:])
     if mode != "check":
-        if os.environ.get("CUDA_VISIBLE_DEVICES") not in ("0,1", "2,3"):
+        if os.environ.get("CUDA_VISIBLE_DEVICES") not in ("0,1", "0,3", "2,3"):
             raise RuntimeError("Use run.sh on the approved pair")
         step = {"r15": 140, "r19": 90}[model]
         source = BASE / f"outputs/fog/v4.1.4/2gpu/1214_branch_entropy_9b_2gpu_{model}/global_step_{step}/actor"
