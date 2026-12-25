@@ -15,7 +15,11 @@ from safetensors.torch import save_file
 from torch.distributed.tensor import Shard
 
 STEPS = {"r15": 140, "r19": 90}
-RUNS = Path(__file__).resolve().parents[3] / "outputs/fog/v4.1.4/2gpu"
+RUNS = (
+    Path(__file__).resolve().parents[3]
+    / "examples/image_restoration_multi_agent/old_verl_grpo"
+    / "outputs/fog/v4.1.4/2gpu"
+)
 BASE = Path("/home/LXJ/Python_Projects/Models/Qwen3.5-9B")
 FILES = (
     "config.json",

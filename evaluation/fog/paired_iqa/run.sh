@@ -8,8 +8,8 @@ for key in NO_PROXY no_proxy; do
         export "$key=${value//\[::1\]/::1}"
     fi
 done
-here=$(cd "$(dirname "$0")" && pwd)
-example=$(realpath "$here/../../../..")
+here=$(cd "$(dirname "$0")" && pwd -P)
+example=$(realpath "$here/../../../examples/image_restoration_multi_agent")
 cd "$example/../.."
 export OLD_VERL_REPO_ROOT=$PWD CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=${PAIR_GPUS:-2,3}
 case $CUDA_VISIBLE_DEVICES in

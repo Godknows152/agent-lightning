@@ -25,21 +25,30 @@ from verl.utils.dataset.rl_dataset import RLHFDataset
 from verl.workers.rollout.replica import TokenOutput
 from verl.workers.rollout.utils import qwen2_5_vl_dedup_image_tokens
 
-BASE = Path(__file__).resolve().parents[3]
+BASE = Path(__file__).resolve().parents[3] / "examples/image_restoration_multi_agent/old_verl_grpo"
 
 
-def guard(first=False):
+def guard(first=False, memory=0.38):
     result = subprocess.check_output(
-        ["nvidia-smi", "-i", os.environ["CUDA_VISIBLE_DEVICES"],
-         "--query-gpu=memory.free,utilization.gpu", "--format=csv,noheader,nounits"],
+        [
+            "nvidia-smi",
+            "-i",
+            os.environ["CUDA_VISIBLE_DEVICES"],
+            "--query-gpu=memory.free,utilization.gpu,memory.total",
+            "--format=csv,noheader,nounits",
+        ],
         text=True,
         timeout=15,
     )
     values = [list(map(int, line.split(","))) for line in result.splitlines()]
-    if len(values) != 2 or any(free < (46080 if first else 12288) or (first and util > 50) for free, util in values):
+    if (
+        len(values) != 2
+        or any(free < (46080 if first else 12288) or (first and util > 50) for free, util, total in values)
+        or (first and values[0][0] < memory * values[0][2] + 12288)
+    ):
         raise RuntimeError(f"Insufficient shared GPU headroom: {values}")
     if first:
-        print("GPU free MiB, utilization:", values)
+        print("GPU free MiB, utilization, total MiB:", values)
 
 
 class RecordingLoop(ToolAgentLoop):
@@ -54,10 +63,11 @@ class RecordingLoop(ToolAgentLoop):
 
 
 class Server:
-    def __init__(self, processor, hf, check, width):
+    def __init__(self, processor, hf, check, width, continuous=False):
         self.processor = processor
         self.check = check
-        if not check:
+        self.continuous = continuous
+        if not check and not continuous:
             from vllm import LLM
 
             self.engine = LLM(
@@ -93,6 +103,10 @@ class Server:
             params = SamplingParams(
                 seed=seed, temperature=1.0, top_p=1.0, top_k=-1, max_tokens=sampling_params["max_new_tokens"]
             )
+            if self.continuous:
+                from vllm.sampling_params import RequestOutputKind
+
+                params.output_kind = RequestOutputKind.FINAL_ONLY
             request = {"prompt_token_ids": ids, "multi_modal_data": {"image": image_data}}
             tokens = await self.batch.submit(request, params)
         self.turns.append({"seed": seed, "tokens": tokens, "text": self.processor.tokenizer.decode(tokens)})
@@ -116,10 +130,22 @@ def config_for(dst):
 
 
 async def main(root, model, mode):
-    width = int(os.environ.get("PAIR_WIDTH", "12"))
-    if not 1 <= width <= 128:
-        raise ValueError("PAIR_WIDTH must be 1..128")
-    dst = root / (mode if width == 1 else f"{mode}_b{width}")
+    started = time.monotonic()
+    settings = None
+    if os.getenv("PAIR_ENGINE", "sync") == "async":
+        from async_eval import Requests, Settings, run_pool
+        from tool_pipeline import ToolPipeline
+
+        settings = Settings.load(mode)
+        width = settings.inflight
+        dst = settings.directory(root, mode)
+    elif os.getenv("PAIR_ENGINE", "sync") == "sync":
+        width = int(os.environ.get("PAIR_WIDTH", "12"))
+        if not 1 <= width <= 128:
+            raise ValueError("PAIR_WIDTH must be 1..128")
+        dst = root / (mode if width == 1 else f"{mode}_b{width}")
+    else:
+        raise ValueError("PAIR_ENGINE must be sync or async")
     dst.mkdir(exist_ok=True)
     cfg = config_for(dst)
     table = pq.read_table(cfg.data.val_files[0])
@@ -127,7 +153,7 @@ async def main(root, model, mode):
     if len(samples) != 200 or len({x["sample_id"] for x in samples}) != 200:
         raise ValueError("Expected 200 unique fog images")
     if mode != "full":
-        samples = samples[: (width + 2) // 3]
+        samples = samples[: settings.images if settings else (width + 2) // 3]
     out = dst / f"{model}.jsonl"
     expected = {
         (x["sample_id"], d): (x["image_path"], 1225000 + 100 * i + 10 * d)
@@ -145,6 +171,11 @@ async def main(root, model, mode):
                 raise ValueError(key)
             if expected.get(key) != (row["original"], row["turns"][0]["seed"]):
                 raise ValueError(f"Sample or seed mismatch: {key}")
+            if settings:
+                if any(turn["seed"] != expected[key][1] + t for t, turn in enumerate(row["turns"])):
+                    raise ValueError(f"Turn seed mismatch: {key}")
+                with Image.open(row["final"]) as image:
+                    image.verify()
             done.add(key)
         if mode != "check" and done == expected.keys():
             print(model, "already complete", len(done))
@@ -158,9 +189,9 @@ async def main(root, model, mode):
         with safe_open(hf / "model.safetensors", framework="pt", device="cpu") as saved:
             if saved.metadata()["source"] != str(source.resolve()) or len(saved.keys()) != 760:
                 raise ValueError(hf)
-        guard(first=True)
+        guard(first=True, memory=settings.memory if settings else 0.38)
     proc = AutoProcessor.from_pretrained(cfg.actor_rollout_ref.model.path)
-    shared = Server(proc, hf, mode == "check", width)
+    shared = Server(proc, hf, mode == "check", width, continuous=settings is not None)
     template = RecordingLoop(DictConfigWrap(cfg), shared, proc.tokenizer, proc, RLHFDataset, DictConfigWrap(cfg.data))
     if not template.current_restoration_prompt:
         raise RuntimeError("Current prompt unavailable")
@@ -211,6 +242,35 @@ async def main(root, model, mode):
             os.fsync(stream.fileno())
 
     jobs = [(i, d) for i, x in enumerate(samples) for d in range(3) if (x["sample_id"], d) not in done]
+    if settings:
+        engine = None if shared.check else settings.engine(hf)
+        try:
+            requests = Requests(engine)
+            ready = time.monotonic()
+            async with ToolPipeline(
+                template.tools["restore_image"], capacity=width, batch_size=settings.tool_batch, wait_ms=5
+            ) as tools:
+                await run_pool(jobs, width, lambda i, d: trajectory(i, d, requests), None if shared.check else guard)
+            elapsed = time.monotonic() - ready
+            stats = dict(
+                model=model,
+                trajectories=len(jobs),
+                setup_s=ready - started,
+                generation_s=elapsed,
+                trajectories_per_min=60 * len(jobs) / elapsed,
+                requests=requests.count,
+                output_tokens=requests.tokens,
+                peak_pending=requests.peak,
+                request_seconds_sum=requests.seconds,
+                tools=tools.stats,
+            )
+            print("async stats:", json.dumps(stats, allow_nan=False))
+            with (dst / "timing.jsonl").open("a") as stream:
+                stream.write(json.dumps(stats, allow_nan=False) + "\n")
+        finally:
+            if engine is not None:
+                engine.shutdown()
+        return
     for start in range(0, len(jobs), width):
         group = jobs[start : start + width]
         batch = Batch(len(group), shared.infer)
@@ -218,6 +278,7 @@ async def main(root, model, mode):
             for i, draw in group:
                 task = tasks.create_task(trajectory(i, draw, batch))
                 task.add_done_callback(batch.finish)
+    print("sync stats:", model, len(jobs), "trajectories, setup + generation seconds:", time.monotonic() - started)
 
 
 if __name__ == "__main__":

@@ -25,7 +25,16 @@ class ReportTest(unittest.TestCase):
                             sample_id=sid,
                             model=model,
                             draw=draw,
-                            scores=dict(maniqa=value, musiq=value, niqe=value, clipiqa=0.1, topiq_nr=value),
+                            scores=dict(
+                                maniqa=value,
+                                musiq=value,
+                                niqe=value,
+                                clipiqa=0.1,
+                                topiq_nr=value,
+                                brisque=value,
+                                hyperiqa=value,
+                                tres=value,
+                            ),
                             calls=draw + 1,
                             status="ok",
                         )
@@ -58,12 +67,35 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(r19["metrics"]["maniqa"]["degradation_rate"], 0)
         self.assertEqual(r19["metrics"]["clipiqa"]["gain_vs_original"], 0)
         paired = report["r19_vs_r15"]
+        groups = report["grouped_comparison"]
+        self.assertEqual(list(groups["in_reward"]), ["maniqa", "niqe", "clipiqa", "topiq_nr"])
+        self.assertEqual(list(groups["held_out"]), ["musiq", "brisque", "hyperiqa", "tres"])
+        self.assertEqual(groups["held_out"]["brisque"]["direction"], "lower")
+        self.assertEqual(paired["brisque"], paired["niqe"])
+        self.assertEqual(r19["metrics"]["brisque"], r19["metrics"]["niqe"])
+        for name in ("hyperiqa", "tres"):
+            self.assertEqual(paired[name], paired["maniqa"])
         self.assertEqual(paired["maniqa"]["win_rate"], 2 / 3)
         self.assertEqual(paired["maniqa"]["ties"], 1)
         self.assertEqual(paired["maniqa"]["win_rate_ci95"], [0, 1])
         self.assertEqual(paired["niqe"]["win_rate"], 0)
         self.assertEqual(paired["niqe"]["mean_gain"], -2 / 3)
         self.assertEqual(paired["niqe"]["mean_gain_ci95"], [-1, 0])
+
+    def test_single_jarvis_draw_against_r19_mean(self) -> None:
+        self.rows = [row for row in self.rows if row["model"] != "r15" or row["draw"] == 1]
+        for row in self.rows:
+            if row["model"] == "r15":
+                row.update(model="jarvisir", draw=0)
+        result = self.run_report("--images", "3", "--baseline", "jarvisir")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["models"]["jarvisir"]["draws_per_image"], 1)
+        self.assertIsNone(report["models"]["jarvisir"]["metrics"]["maniqa"]["mean_within_image_std"])
+        self.assertEqual(report["r19_vs_jarvisir"]["brisque"]["mean_gain"], -2 / 3)
+        self.assertEqual(report["r19_vs_jarvisir"]["tres"]["mean_gain"], 2 / 3)
+        self.rows.pop()
+        self.assertIn("missing", self.run_report("--images", "3", "--baseline", "jarvisir").stderr)
 
     def test_invalid_inputs(self) -> None:
         self.assertIn("expected 200 images", self.run_report().stderr)

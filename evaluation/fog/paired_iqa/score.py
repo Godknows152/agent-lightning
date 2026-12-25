@@ -10,7 +10,7 @@ import math
 from pathlib import Path
 from typing import Any, Callable
 
-METRICS = ("maniqa", "musiq", "niqe", "clipiqa", "topiq_nr")
+from paired_metrics import METRICS
 Row = dict[str, Any]
 Key = tuple[str, str, int]
 
@@ -64,7 +64,10 @@ def validate(scores: dict[str, float]) -> None:
 
 
 def run(root: Path, device: str) -> None:
-    entries = manifest(root)
+    score_entries(root, device, manifest(root))
+
+
+def score_entries(root: Path, device: str, entries: dict[Key, tuple[Path, int, str]]) -> None:
     output = root / "scores.jsonl"
     # Bind each saved row to the input bytes, even if a rerun replaces a PNG in place.
     hashes = {path: hashlib.sha256(path.read_bytes()).hexdigest() for path in {p for p, _, _ in entries.values()}}
@@ -80,6 +83,8 @@ def run(root: Path, device: str) -> None:
                 stream.truncate(stream.tell() - len(line))
                 break
             row: Row = json.loads(line)
+            if "fast_score" in row:
+                raise ValueError("Different scoring protocol: resume with fast_score.py")
             key = row["model"], row["sample_id"], row["draw"]
             if key in done or key not in entries:
                 raise ValueError(f"Duplicate or unknown saved result: {key}")
