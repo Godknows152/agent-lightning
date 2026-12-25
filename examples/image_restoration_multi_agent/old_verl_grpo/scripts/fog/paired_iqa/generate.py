@@ -111,6 +111,27 @@ async def main(root, model, mode):
     samples = table["extra_info"].to_pylist()
     if len(samples) != 200 or len({x["sample_id"] for x in samples}) != 200:
         raise ValueError("Expected 200 unique fog images")
+    out = dst / f"{model}.jsonl"
+    expected = {
+        (x["sample_id"], d): (x["image_path"], 1225000 + 100 * i + 10 * d)
+        for i, x in enumerate(samples if mode == "full" else samples[:1])
+        for d in range(3)
+    }
+    done = set()
+    if mode == "check":
+        out = dst / f"check-{os.getpid()}.jsonl"
+    if out.exists():
+        for line in out.read_text().splitlines():
+            row = json.loads(line)
+            key = (row["sample_id"], row["draw"])
+            if row["model"] != model or key in done or not Path(row["final"]).is_file():
+                raise ValueError(key)
+            if expected.get(key) != (row["original"], row["turns"][0]["seed"]):
+                raise ValueError(f"Sample or seed mismatch: {key}")
+            done.add(key)
+        if mode != "check" and done == expected.keys():
+            print(model, "already complete", len(done))
+            return
     hf = root / ("hf" + model[1:])
     if mode != "check":
         if os.environ.get("CUDA_VISIBLE_DEVICES") != "2,3":
@@ -126,17 +147,6 @@ async def main(root, model, mode):
     loop = RecordingLoop(DictConfigWrap(cfg), server, proc.tokenizer, proc, RLHFDataset, DictConfigWrap(cfg.data))
     if not loop.current_restoration_prompt:
         raise RuntimeError("Current prompt unavailable")
-    out = dst / f"{model}.jsonl"
-    done = set()
-    if mode == "check":
-        out = dst / f"check-{os.getpid()}.jsonl"
-    if out.exists():
-        for line in out.read_text().splitlines():
-            row = json.loads(line)
-            key = (row["sample_id"], row["draw"])
-            if row["model"] != model or key in done or not Path(row["final"]).is_file():
-                raise ValueError(key)
-            done.add(key)
     for i, extra in enumerate(samples if mode == "full" else samples[:1]):
         raw = table["images"][i].as_py()[0]["bytes"]
         original = extra["image_path"]
