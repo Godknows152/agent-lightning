@@ -1,19 +1,22 @@
 """Run frozen fog policies through the native tool loop, without Ray or a trainer."""
 
 import asyncio
+import copy
 import hashlib
 import io
 import json
 import os
-import sys
 import subprocess
-from safetensors import safe_open
+import sys
+import time
 from pathlib import Path
 
 import pyarrow.parquet as pq
 import yaml
+from batching import Batch
 from hydra import compose, initialize_config_dir
 from PIL import Image
+from safetensors import safe_open
 from transformers import AutoProcessor
 from verl.experimental.agent_loop.agent_loop import DictConfigWrap
 from verl.experimental.agent_loop.tool_agent_loop import ToolAgentLoop
@@ -26,7 +29,8 @@ BASE = Path(__file__).resolve().parents[3]
 
 def guard(first=False):
     result = subprocess.check_output(
-        ["nvidia-smi", "-i", "2,3", "--query-gpu=memory.free,utilization.gpu", "--format=csv,noheader,nounits"],
+        ["nvidia-smi", "-i", os.environ["CUDA_VISIBLE_DEVICES"],
+         "--query-gpu=memory.free,utilization.gpu", "--format=csv,noheader,nounits"],
         text=True,
         timeout=15,
     )
@@ -49,7 +53,7 @@ class RecordingLoop(ToolAgentLoop):
 
 
 class Server:
-    def __init__(self, processor, hf, check):
+    def __init__(self, processor, hf, check, width):
         self.processor = processor
         self.check = check
         if not check:
@@ -61,12 +65,19 @@ class Server:
                 tensor_parallel_size=1,
                 gpu_memory_utilization=0.38,
                 max_model_len=8192,
-                max_num_seqs=1,
+                max_num_seqs=width,
                 enforce_eager=True,
                 limit_mm_per_prompt={"image": 1, "video": 0},
                 generation_config="vllm",
                 enable_prefix_caching=False,
             )
+
+    def infer(self, requests, params):
+        guard()
+        start = time.monotonic()
+        results = self.engine.generate(requests, params, use_tqdm=False)
+        print(f"batch={len(results)} seconds={time.monotonic()-start:.2f}")
+        return [list(result.outputs[0].token_ids) for result in results]
 
     async def generate(self, prompt_ids, sampling_params, image_data, **kwargs):
         ids = qwen2_5_vl_dedup_image_tokens(prompt_ids, self.processor)
@@ -82,7 +93,7 @@ class Server:
                 seed=seed, temperature=1.0, top_p=1.0, top_k=-1, max_tokens=sampling_params["max_new_tokens"]
             )
             request = {"prompt_token_ids": ids, "multi_modal_data": {"image": image_data}}
-            tokens = list(self.engine.generate([request], params, use_tqdm=False)[0].outputs[0].token_ids)
+            tokens = await self.batch.submit(request, params)
         self.turns.append({"seed": seed, "tokens": tokens, "text": self.processor.tokenizer.decode(tokens)})
         return TokenOutput(token_ids=tokens)
 
@@ -104,17 +115,22 @@ def config_for(dst):
 
 
 async def main(root, model, mode):
-    dst = root / mode
+    width = int(os.environ.get("PAIR_WIDTH", "12"))
+    if not 1 <= width <= 48:
+        raise ValueError("PAIR_WIDTH must be 1..48")
+    dst = root / (mode if width == 1 else f"{mode}_b{width}")
     dst.mkdir(exist_ok=True)
     cfg = config_for(dst)
     table = pq.read_table(cfg.data.val_files[0])
     samples = table["extra_info"].to_pylist()
     if len(samples) != 200 or len({x["sample_id"] for x in samples}) != 200:
         raise ValueError("Expected 200 unique fog images")
+    if mode != "full":
+        samples = samples[: (width + 2) // 3]
     out = dst / f"{model}.jsonl"
     expected = {
         (x["sample_id"], d): (x["image_path"], 1225000 + 100 * i + 10 * d)
-        for i, x in enumerate(samples if mode == "full" else samples[:1])
+        for i, x in enumerate(samples)
         for d in range(3)
     }
     done = set()
@@ -134,7 +150,7 @@ async def main(root, model, mode):
             return
     hf = root / ("hf" + model[1:])
     if mode != "check":
-        if os.environ.get("CUDA_VISIBLE_DEVICES") != "2,3":
+        if os.environ.get("CUDA_VISIBLE_DEVICES") not in ("0,1", "2,3"):
             raise RuntimeError("Use run.sh on the approved pair")
         step = {"r15": 140, "r19": 90}[model]
         source = BASE / f"outputs/fog/v4.1.4/2gpu/1214_branch_entropy_9b_2gpu_{model}/global_step_{step}/actor"
@@ -143,57 +159,66 @@ async def main(root, model, mode):
                 raise ValueError(hf)
         guard(first=True)
     proc = AutoProcessor.from_pretrained(cfg.actor_rollout_ref.model.path)
-    server = Server(proc, hf, mode == "check")
-    loop = RecordingLoop(DictConfigWrap(cfg), server, proc.tokenizer, proc, RLHFDataset, DictConfigWrap(cfg.data))
-    if not loop.current_restoration_prompt:
+    shared = Server(proc, hf, mode == "check", width)
+    template = RecordingLoop(DictConfigWrap(cfg), shared, proc.tokenizer, proc, RLHFDataset, DictConfigWrap(cfg.data))
+    if not template.current_restoration_prompt:
         raise RuntimeError("Current prompt unavailable")
-    for i, extra in enumerate(samples if mode == "full" else samples[:1]):
+
+    async def trajectory(i, draw, batch):
+        extra = samples[i]
+        loop = copy.copy(template)
+        server = loop.server_manager = copy.copy(shared)
+        server.batch = batch
         raw = table["images"][i].as_py()[0]["bytes"]
         original = extra["image_path"]
         if extra["tools_kwargs"]["restore_image"]["create_kwargs"]["image_path"] != original:
             raise ValueError(original)
-        for draw in range(1 if mode == "check" else 3):
-            if (extra["sample_id"], draw) in done:
-                continue
-            if mode != "check":
-                guard()
-            server.seed = 1225000 + 100 * i + 10 * draw
-            server.turns = []
-            loop.summary = {}
-            messages = table["prompt"][i].as_py()
-            content = messages[-1]["content"].removeprefix("<image>\n")
-            messages[-1]["content"] = [
-                {"type": "image", "image": Image.open(io.BytesIO(raw)).convert("RGB")},
-                {"type": "text", "text": content},
-            ]
-            output = await loop.run(
-                {}, raw_prompt=messages, tools_kwargs=extra["tools_kwargs"], extra_info=extra, data_source="restoration"
+        server.seed = 1225000 + 100 * i + 10 * draw
+        server.turns = []
+        loop.summary = {}
+        messages = table["prompt"][i].as_py()
+        content = messages[-1]["content"].removeprefix("<image>\n")
+        messages[-1]["content"] = [
+            {"type": "image", "image": Image.open(io.BytesIO(raw)).convert("RGB")},
+            {"type": "text", "text": content},
+        ]
+        output = await loop.run(
+            {}, raw_prompt=messages, tools_kwargs=extra["tools_kwargs"], extra_info=extra, data_source="restoration"
+        )
+        summary = loop.summary
+        if output.extra_fields.get("tool_execution_error_penalty_applied") or summary.get("failed_tool_call_count"):
+            raise RuntimeError(
+                (extra["sample_id"], draw, summary, output.extra_fields.get("tool_execution_error_penalty_reason"))
             )
-            summary = loop.summary
-            if output.extra_fields.get("tool_execution_error_penalty_applied") or summary.get("failed_tool_call_count"):
-                raise RuntimeError(
-                    (extra["sample_id"], draw, summary, output.extra_fields.get("tool_execution_error_penalty_reason"))
-                )
-            final = summary.get("final_image", original)
-            with Image.open(final) as image:
-                image.verify()
-            row = dict(
-                model=model,
-                sample_id=extra["sample_id"],
-                draw=draw,
-                original=original,
-                final=final,
-                calls=summary.get("restoration_step_count", 0),
-                status=summary.get("termination_reason", "no_tool"),
-                turns=server.turns,
-                summary=summary,
-                prompt_image_sha256=hashlib.sha256(raw).hexdigest(),
-            )
-            print(model, i, draw, row["status"], summary.get("action_path"))
-            with out.open("a") as stream:
-                stream.write(json.dumps(row, allow_nan=False) + "\n")
-                stream.flush()
-                os.fsync(stream.fileno())
+        final = summary.get("final_image", original)
+        with Image.open(final) as image:
+            image.verify()
+        row = dict(
+            model=model,
+            sample_id=extra["sample_id"],
+            draw=draw,
+            original=original,
+            final=final,
+            calls=summary.get("restoration_step_count", 0),
+            status=summary.get("termination_reason", "no_tool"),
+            turns=server.turns,
+            summary=summary,
+            prompt_image_sha256=hashlib.sha256(raw).hexdigest(),
+        )
+        print(model, i, draw, row["status"], summary.get("action_path"))
+        with out.open("a") as stream:
+            stream.write(json.dumps(row, allow_nan=False) + "\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+
+    jobs = [(i, d) for i, x in enumerate(samples) for d in range(3) if (x["sample_id"], d) not in done]
+    for start in range(0, len(jobs), width):
+        group = jobs[start : start + width]
+        batch = Batch(len(group), shared.infer)
+        async with asyncio.TaskGroup() as tasks:
+            for i, draw in group:
+                task = tasks.create_task(trajectory(i, draw, batch))
+                task.add_done_callback(batch.finish)
 
 
 if __name__ == "__main__":

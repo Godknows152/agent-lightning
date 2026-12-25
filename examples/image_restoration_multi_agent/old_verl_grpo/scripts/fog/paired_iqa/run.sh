@@ -11,7 +11,11 @@ done
 here=$(cd "$(dirname "$0")" && pwd)
 example=$(realpath "$here/../../../..")
 cd "$example/../.."
-export OLD_VERL_REPO_ROOT=$PWD CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=2,3
+export OLD_VERL_REPO_ROOT=$PWD CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=${PAIR_GPUS:-2,3}
+case $CUDA_VISIBLE_DEVICES in
+  0,1|2,3) ;;
+  *) echo 'Expected PAIR_GPUS=0,1 or 2,3' >&2; exit 64 ;;
+esac
 export PATH=/home/LXJ/anaconda3/envs/agent-lightning/bin:$PATH
 export PYTHONPATH="/tmp/a800_qwen35_accelerate_compat:$example/verl_backend:$example"
 export A800_PATCH_ACCELERATE_META=1 A800_PATCH_IQA_RUNTIME=1 RESTORATION_DISABLE_CUDNN=0
@@ -29,7 +33,7 @@ flock -n 9 || exit 75
 case ${2:?check, smoke or full} in
   check) export CUDA_VISIBLE_DEVICES=''; exec python "$here/generate.py" "$root" r15 check ;;
   smoke|full)
-    exec 8>"$HOME/.fog-paired-iqa-23.lock"
+    exec 8>"$HOME/.fog-paired-iqa-${CUDA_VISIBLE_DEVICES/,/}.lock"
     flock -n 8 || exit 75
     for m in r15 r19; do python "$here/generate.py" "$root" "$m" "$2"; done ;;
   *) exit 64 ;;
