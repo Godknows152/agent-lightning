@@ -60,8 +60,11 @@ def test_group_metrics_and_nonbroadcast_rejection():
         branch_weight_metrics(batch, 1.0, 0.002)
 
 
-@pytest.mark.parametrize("score, expected", [(1.0, 0.0), (0.0, 0.0), (-0.25, 0.25), (-2.0, 1.0)])
-def test_r19_equals_scaled_fixed_loss(monkeypatch, score, expected):
+@pytest.mark.parametrize(
+    "score, expected, override",
+    [(1.0, 0.0, None), (0.0, 0.0, None), (-0.25, 0.25, None), (-2.0, 1.0, None), (0.0, 0.5, 0.5)],
+)
+def test_branch_weight_equals_scaled_fixed_loss(monkeypatch, score, expected, override):
     from .test_restoration_buckets_on_cpu import actor, cpu_logprobs, impl, model_engine, sample, tu
 
     monkeypatch.setattr(impl, "logprobs_from_logits", cpu_logprobs)
@@ -71,6 +74,8 @@ def test_r19_equals_scaled_fixed_loss(monkeypatch, score, expected):
 
     def run(temperature, coeff):
         td = sample()
+        if override is not None and temperature is not None:
+            td["zero_adv_branch_weight"] = torch.tensor([override, 0.0])
         td["advantages"][0] = td["response_mask"][0] * score
         tu.assign_non_tensor(td, decision_point_branch_entropy_coeff=coeff, decision_branch_grad_monitor=True)
         fn = actor("vanilla")

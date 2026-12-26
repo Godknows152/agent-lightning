@@ -80,6 +80,14 @@ class TestReduceMetrics(unittest.TestCase):
 class TestRestorationPenaltyMetrics(unittest.TestCase):
     """Tests for cause-specific restoration penalty event counters."""
 
+    def test_zero_cost_diagnostics_do_not_count_as_penalties(self) -> None:
+        records = np.empty(1, dtype=object)
+        records[0] = [{"reason": "no_tool_call", "value": 0.0, "diagnostic_only": True}]
+        batch = DataProto(batch=TensorDict({}, batch_size=[1]), non_tensor_batch={"penalty_records": records})
+        metrics = compute_restoration_penalty_metrics(batch)
+        self.assertEqual(metrics["restoration_violation/no_tool_call_count"], 1)
+        self.assertEqual(metrics["restoration_penalty/no_tool_call_count"], 0)
+
     def test_counts_only_real_negative_penalty_events_by_reason(self):
         penalty_records = np.empty(4, dtype=object)
         penalty_records[:] = [

@@ -139,6 +139,7 @@ def ppo_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None)
         if any(value is None for value in (decision_branch_entropy, decision_branch_normalized_entropy, decision_branch_legal_mass)):
             raise ValueError("current-policy branch entropy outputs are required when branch entropy is enabled")
     # Streaming uses the original response mask and full trajectory denominators.
+    zero_branch_weight = data.get("zero_adv_branch_weight", None)
     full_turn_counts = data.get("restoration_turn_counts", None)
     replay_rows = data.get("restoration_active_rows", None)
     data = data.select(*fields).to_padded_tensor()
@@ -222,7 +223,7 @@ def ppo_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None)
         if temperature is not None:
             # Replay leaves the full trajectory mask intact. Only branch_found is bucket-local.
             scores = trajectory_advantages(advantages, response_mask)
-            trajectory_weights = negative_advantage_weights(scores, temperature)
+            trajectory_weights = negative_advantage_weights(scores, temperature, zero_branch_weight)
             scale = config.global_batch_info["dp_size"] / max(denominator, 1)
             objective_entropy = (trajectory_weights * per_trajectory)[valid_branch_trajectories].sum() * scale
             if replay_rows is None:

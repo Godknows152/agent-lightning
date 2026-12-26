@@ -1,0 +1,134 @@
+# Old-verl GRPO config for a fresh two-GPU full-parameter Qwen3.5-9B Fog run.
+# Pure image rewards, weak token entropy and training-aligned stochastic validation.
+
+hydra:
+  searchpath:
+    - file://${oc.env:OLD_VERL_REPO_ROOT}/examples/image_restoration_multi_agent/old_verl_grpo/config
+    - file://${oc.env:OLD_VERL_REPO_ROOT}/examples/image_restoration_multi_agent/verl_backend/verl/trainer/config
+
+defaults:
+  - restoration_common_config_4gpu
+  - _self_
+
+data:
+  train_files:
+    - examples/image_restoration_multi_agent/old_verl_grpo/data/1208/fog_train.parquet
+  # With three trajectories per image, keep each validation batch at the training load (16 x 3).
+  val_batch_size: ${data.train_batch_size}
+  val_files:
+    - examples/image_restoration_multi_agent/old_verl_grpo/data/1208/fog_val.parquet
+  apply_chat_template_kwargs:
+    enable_thinking: true
+
+actor_rollout_ref:
+  model:
+    path: /home/LXJ/Python_Projects/Models/Qwen3.5-9B
+    # Start full-parameter actor and reference from the base model.
+    lora_adapter_path: null
+    lora_rank: 0
+    lora_alpha: 0
+    target_modules: []
+    reference_lora_adapter_path: null
+  rollout:
+    name: vllm
+    calculate_log_probs: true
+    # Inherit the training distribution and trajectory count, including CLI overrides.
+    val_kwargs:
+      do_sample: ${actor_rollout_ref.rollout.do_sample}
+      temperature: ${actor_rollout_ref.rollout.temperature}
+      top_p: ${actor_rollout_ref.rollout.top_p}
+      top_k: ${actor_rollout_ref.rollout.top_k}
+      n: ${actor_rollout_ref.rollout.n}
+    tensor_model_parallel_size: 2
+    gpu_memory_utilization: 0.2
+    max_num_seqs: 48
+    max_model_len: 8192
+    log_prob_micro_batch_size_per_gpu: 2
+    multi_turn:
+      phase_separated_tool_execution: true
+      tool_config_path: examples/image_restoration_multi_agent/old_verl_grpo/config/tool_config/v2/restoration_tool_config_1214_branch_entropy_9b_2gpu_r21.yaml
+  ref:
+    use_separate_lora_reference: false
+    log_prob_micro_batch_size_per_gpu: 2
+  actor:
+    freeze_vision_tower: false
+    policy_loss:
+      loss_mode: bypass_mode
+      rollout_correction: ${algorithm.rollout_correction}
+    # Checkpoint resume is disabled for this fresh full-parameter run.
+    checkpoint:
+      load_contents: [optimizer, extra]
+      save_contents: [model, optimizer, extra]
+    # Average tokens per trajectory, then trajectories per PPO minibatch.
+    loss_agg_mode: seq-mean-token-mean
+    # Keep the warmup/cosine schedule, with a lower peak LR.
+    optim:
+      lr: 1.0e-5
+      lr_scheduler_type: cosine
+      lr_warmup_steps_ratio: 0.05
+      # Use warmup step 1 for the first rollout, before the first optimizer step.
+      zero_indexed_step: false
+      min_lr_ratio: 0.1
+      num_cycles: 0.5
+    # Fallback sizes only; restoration batches use the token limits below.
+    ppo_mini_batch_size: 8
+    ppo_micro_batch_size_per_gpu: 1
+    entropy_coeff: 0.0002
+    kl_loss_coef: 0.06
+    # Average normalized trie-branch entropy within each trajectory.
+    decision_point_entropy_coeff: 0.0
+    decision_point_branch_entropy_coeff: 0.002
+    # Gate branch entropy by negative advantage, not training progress.
+    branch_entropy_negative_advantage_temperature: 1.0
+
+algorithm:
+  rollout_correction:
+    bypass_mode: true
+    loss_type: ppo_clip
+    rollout_is: null
+    rollout_rs: null
+  kl_ctrl:
+    kl_coef: 0.06
+
+trainer:
+  restoration_multi_surface: true
+  restoration_xml_fallback: true
+  n_gpus_per_node: 2
+  project_name: 1208RL
+  experiment_name: "1214_branch_entropy_9b_2gpu_r21"
+  resume_mode: disable
+  resume_from_path: null
+  # New isolated output for a fresh 9B two-GPU run.
+  default_local_dir: /home/LXJ/Python_Projects/Agent_Lightning-restoration-entropy/examples/image_restoration_multi_agent/old_verl_grpo/outputs/fog/v4.1.4/2gpu/1214_branch_entropy_9b_2gpu_r21
+  total_epochs: 3
+  total_training_steps: 186
+  ray_kwargs:
+    ray_init:
+      runtime_env:
+        env_vars:
+          VERL_FSDP_SYNC_CPU_OFFLOAD: "1"
+          VERL_FSDP_MANUAL_REF_OFFLOAD: "1"
+          CUDA_VISIBLE_DEVICES: "0,1"
+          SWANLAB_LOG_DIR: "/home/LXJ/Python_Projects/Agent_Lightning-restoration-entropy/examples/image_restoration_multi_agent/old_verl_grpo/outputs/fog/v4.1.4/2gpu/1214_branch_entropy_9b_2gpu_r21/swanlab"
+          PYTHONPATH: "${oc.env:PYTHONPATH}"
+          A800_PATCH_ACCELERATE_META: "1"
+          A800_PATCH_IQA_RUNTIME: "1"
+          RAY_TMPDIR: "/tmp/r1214_branch_entropy_9b_2gpu_r21"
+          VERL_LOG_DIR: "/home/LXJ/Python_Projects/Agent_Lightning-restoration-entropy/examples/image_restoration_multi_agent/old_verl_grpo/log/fog/v4.1.4/2gpu/1214_branch_entropy_9b_2gpu_r21"
+          RESTORATION_DISABLE_CUDNN: "${oc.env:RESTORATION_DISABLE_CUDNN,1}"
+          TURBO_RAIN_XFORMERS_OVERLAY: "/tmp/a800-xformers-torch210"
+          MSLK_PYTHON_ONLY: "1"
+          LD_LIBRARY_PATH: "${oc.env:LD_LIBRARY_PATH,}"
+          LD_PRELOAD: "${oc.env:LD_PRELOAD,}"
+
+# Worker runtime uses the top-level ray_kwargs, not trainer.ray_kwargs.
+ray_kwargs:
+  ray_init:
+    runtime_env:
+      env_vars:
+        VERL_FSDP_SYNC_CPU_OFFLOAD: "1"
+        VERL_FSDP_MANUAL_REF_OFFLOAD: "1"
+        VERL_REPLAY_ACTOR_TOKENS: "8192"
+        VERL_REPLAY_INFER_TOKENS: "16384"
+        VERL_REPLAY_ACTOR_TARGETS: "2500"
+        VERL_REPLAY_INFER_TARGETS: "5000"

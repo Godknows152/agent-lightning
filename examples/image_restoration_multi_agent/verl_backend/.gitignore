@@ -16,6 +16,9 @@ restoration_tools/dependences/
 restoration_tools/**/.git/
 
 data/
+!/verl/trainer/config/data/
+/verl/trainer/config/data/*
+!/verl/trainer/config/data/legacy_data.yaml
 log/
 
 **/*.pt

@@ -164,7 +164,7 @@ DEGRADATION_ACTION_AFFINITY: dict[str, dict[str, float]] = {
 
 # Legacy IQA metric weights per degradation type (QAlign, MANIQA, MUSIQ, CLIPIQA, NIQE).
 # Prefer loading a data-driven map from local training data via ``iqa_weight_map_path``.
-# balanced_v1 changes penalties only: preserve the IQA weights for comparable image gains.
+# balanced_v1 and pure_image_v1 share IQA weights: R21 ablates only non-image contributions.
 SCORE_WEIGHT_MAP: dict[str, list[float]] = {
     "night": [2.0 / 9, 2.0 / 9, 0.0, 2.0 / 9, 3.0 / 9],
     "low_light": [2.0 / 9, 2.0 / 9, 0.0, 2.0 / 9, 3.0 / 9],
@@ -1162,7 +1162,9 @@ class RestorationTool(BaseTool):
         self.iqa_metric_config_path = config.get("iqa_metric_config_path", None)
         self.iqa_weight_map_path = config.get("iqa_weight_map_path", None)
         self.reward_profile = config.get("reward_profile")
-        self.balanced_rewards = self.reward_profile == "balanced_v1"
+        self.pure_image_only = self.reward_profile == "pure_image_v1"
+        # Keep strict IQA checks and environment error propagation in both profiles.
+        self.balanced_rewards = self.reward_profile == "balanced_v1" or self.pure_image_only
         self.reward_mode = str(config.get("reward_mode", REWARD_MODE_STEP_MIXED_V1))
         if self.reward_mode not in SUPPORTED_REWARD_MODES:
             raise ValueError(
@@ -1181,6 +1183,14 @@ class RestorationTool(BaseTool):
         self.repeat_action_penalty = float(config.get("repeat_action_penalty", REPEAT_ACTION_PENALTY))
         self.repeat_low_gain_penalty = float(config.get("repeat_low_gain_penalty", REPEAT_LOW_GAIN_PENALTY))
         self.repeat_low_gain_threshold = float(config.get("repeat_low_gain_threshold", REPEAT_LOW_GAIN_THRESHOLD))
+        if self.pure_image_only and (
+            self.reward_mode != REWARD_MODE_MARGINAL_EFFICIENCY_V1
+            or self.tool_call_cost
+            or self.affinity_bonus_scale
+            or self.repeat_action_penalty
+            or self.repeat_low_gain_penalty
+        ):
+            raise ValueError("pure_image_v1 requires marginal_efficiency_v1 and zero costs, bonuses and penalties")
         # A schema constraint, distinct from the legacy reward-only early-stop threshold.
         self.min_stop_successes = (
             max(1, int(config["prompt_min_stop_tool_calls"])) if "prompt_min_stop_tool_calls" in config else 0
@@ -1758,13 +1768,11 @@ class RestorationTool(BaseTool):
         repeat_count = self._count_trajectory_type_repeats(actions_history, action)
         repeat_penalty = self._calculate_repeat_penalty(marginal, repeat_count)
 
-        reward = float(
-            torch.clamp(
-                torch.tensor(base_reward - self.tool_call_cost - repeat_penalty),
-                -10.0,
-                10.0,
-            ).item()
-        )
+        # The logged pure-image component is the signed, unclipped base reward.
+        reward = base_reward
+        if not self.pure_image_only:
+            net_reward = base_reward - self.tool_call_cost - repeat_penalty
+            reward = float(torch.clamp(torch.tensor(net_reward), -10.0, 10.0).item())
         return {
             "reward": reward,
             "base_reward": float(base_reward),
@@ -2172,6 +2180,8 @@ class RestorationTool(BaseTool):
         stop_unavailable = instance is not None and instance["step"] < self.min_stop_successes
         if action is None or action not in allowed_actions or (action == "stop" and stop_unavailable):
             invalid_reward = -3.0 if self.balanced_rewards else INVALID_ACTION_REWARD
+            if self.pure_image_only:
+                invalid_reward = 0.0
             allowed_model_actions = sorted(
                 name
                 for name, runtime in self.model_to_runtime_actions.items()

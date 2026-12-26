@@ -125,6 +125,7 @@ class ToolAgentLoop(AgentLoopBase):
     # E.g. scale=1.0 → using scunet 3 times costs -1.0*(3-1) = -2.0 total.
     TRAJECTORY_REPEAT_PENALTY_SCALE = 1.0
     _balanced_rewards = False
+    _pure_image_only = False
     _stop_min_successes: int | None = None
     _BALANCED_FORMAT_COSTS = {
         "generated_response_length_limit_reached": 5.0,
@@ -142,14 +143,18 @@ class ToolAgentLoop(AgentLoopBase):
         self._stop_min_successes = (
             max(1, int(config["prompt_min_stop_tool_calls"])) if "prompt_min_stop_tool_calls" in config else None
         )
-        if config.get("reward_profile") == "balanced_v1":
+        self._pure_image_only = config.get("reward_profile") == "pure_image_v1"
+        if self._pure_image_only or config.get("reward_profile") == "balanced_v1":
             self._balanced_rewards = True
-            self.NO_TOOL_CALL_PENALTY = -3.0
-            self.INVALID_TOOL_CALL_PENALTY = -3.0
-            self.MALFORMED_TOOL_CALL_PENALTY = -3.0
-            self.OUTPUT_FORMAT_PENALTY = -3.0
-            self.FORGED_ROLE_AFTER_TOOL_CALL_PENALTY = -2.0
+            invalid = 0.0 if self._pure_image_only else -3.0
+            self.NO_TOOL_CALL_PENALTY = invalid
+            self.INVALID_TOOL_CALL_PENALTY = invalid
+            self.MALFORMED_TOOL_CALL_PENALTY = invalid
+            self.OUTPUT_FORMAT_PENALTY = invalid
+            self.FORGED_ROLE_AFTER_TOOL_CALL_PENALTY = 0.0 if self._pure_image_only else -2.0
             self.TRAJECTORY_REPEAT_PENALTY_SCALE = 0.0
+            if self._pure_image_only:
+                self._BALANCED_FORMAT_COSTS = dict.fromkeys(self._BALANCED_FORMAT_COSTS, 0.0)
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -180,8 +185,8 @@ class ToolAgentLoop(AgentLoopBase):
         """Return the number of model tokens eligible for policy loss."""
         return sum(agent_data.response_mask)
 
-    @staticmethod
     def _record_penalty(
+        self,
         agent_data: AgentData,
         *,
         reason: str,
@@ -190,9 +195,14 @@ class ToolAgentLoop(AgentLoopBase):
         model_response: str | None = None,
         details: dict[str, Any] | None = None,
     ) -> None:
-        """Record one real negative reward contribution with a stable cause."""
+        """Keep zero-cost policy violations separate from actual penalties."""
 
         value = float(value)
+        if self._pure_image_only and value == 0.0:
+            agent_data.extra_fields.setdefault("penalty_records", []).append(
+                {"reason": reason, "value": 0.0, "diagnostic_only": True, "occurrences": occurrences}
+            )
+            return
         if value >= 0.0:
             return
 
@@ -853,6 +863,8 @@ class ToolAgentLoop(AgentLoopBase):
                 stop_reward = components["stop_reward"]
                 other_penalty = components["other_penalty"]
                 trajectory_reward = float(sum(agent_data.tool_rewards)) if agent_data.tool_rewards else 0.0
+                if self._pure_image_only and (trajectory_reward != pure_image_reward or stop_reward != 0.0):
+                    raise RuntimeError("pure_image_v1 received a non-image reward contribution")
                 agent_data.extra_fields["reward_components"] = {
                     "no_tool_call_penalty": float(agent_data.extra_fields.get("no_tool_call_penalty", 0.0)),
                     "invalid_tool_call_penalty": float(agent_data.extra_fields.get("invalid_tool_call_penalty", 0.0)),

@@ -713,3 +713,23 @@ def test_generation_persists_stop_eligibility_and_uses_matching_parser_schema():
     assert data.extra_fields["restoration_stop_allowed"] == [False, False, True]
     assert data.extra_fields["trace"] == 1
     assert enums == [["scunet"], ["scunet"], ["scunet", "stop"]]
+
+
+def test_pure_image_violations_are_diagnostics_only() -> None:
+    loop = _loop_with_text("unfinished")
+    loop.tools = {"restore_image": SimpleNamespace(config={"reward_profile": "pure_image_v1"})}
+    loop._configure_restoration_rewards()
+    assert loop.TRAJECTORY_REPEAT_PENALTY_SCALE == 0.0
+    data = _agent_data()
+    loop._classify_restoration_turn_without_parsed_tool(data, generated_budget_exhausted=False)
+    for reason in loop._BALANCED_FORMAT_COSTS:
+        data.assistant_turns += 1
+        loop._apply_output_format_penalty(data, reason=reason, response_len=3)
+    for name, args in [("bad", "{}"), ("restore_image", "{"), ("restore_image", "[]")]:
+        _, reward, info = asyncio.run(loop._call_tool(FunctionCall(name=name, arguments=args), {}, data))
+        assert reward == 0.0 and info["error"]
+    assert all(r["diagnostic_only"] and r["value"] == 0.0 for r in data.extra_fields["penalty_records"])
+    assert len(data.extra_fields["penalty_records"]) == len(loop._BALANCED_FORMAT_COSTS) + 4
+    assert not any(data.tool_rewards)
+    assert loop._finalize_restoration_reward_components(data)["other_penalty"] == 0.0
+    assert _balanced_loop()._BALANCED_FORMAT_COSTS["generated_response_length_limit_reached"] == 5.0

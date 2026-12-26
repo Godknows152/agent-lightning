@@ -319,6 +319,7 @@ def compute_restoration_penalty_metrics(batch: DataProto) -> dict[str, Any]:
     if batch_size == 0:
         return {}
 
+    metrics: dict[str, int] = {}
     reason_counts = {reason: 0 for reason in RESTORATION_PENALTY_METRIC_NAMES}
     for trajectory_records in _as_penalty_record_lists(
         batch.non_tensor_batch.get("penalty_records"),
@@ -331,11 +332,13 @@ def compute_restoration_penalty_metrics(batch: DataProto) -> dict[str, Any]:
                 occurrences = max(1, int(record.get("occurrences", 1)))
             except (TypeError, ValueError):
                 continue
+            if reason and value == 0.0 and record.get("diagnostic_only"):
+                key = f"restoration_violation/{reason}_count"
+                metrics[key] = metrics.get(key, 0) + occurrences
             if not reason or value >= 0.0:
                 continue
             reason_counts[reason] = reason_counts.get(reason, 0) + occurrences
 
-    metrics = {}
     for reason, count in reason_counts.items():
         metric_name = RESTORATION_PENALTY_METRIC_NAMES.get(reason, f"{reason}_count")
         metrics[f"restoration_penalty/{metric_name}"] = int(count)

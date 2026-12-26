@@ -18,11 +18,18 @@ def trajectory_advantages(advantages: torch.Tensor, response_mask: torch.Tensor)
     return scores.squeeze(1).masked_fill(~mask.any(dim=1), 0)
 
 
-def negative_advantage_weights(scores: torch.Tensor, temperature: float) -> torch.Tensor:
+def negative_advantage_weights(
+    scores: torch.Tensor, temperature: float, zero_weight: torch.Tensor | None = None
+) -> torch.Tensor:
     """Weights only affect branch entropy, never the policy surrogate."""
     if not math.isfinite(temperature) or temperature <= 0:
         raise ValueError("Expected a finite positive temperature")
-    return (-scores.detach().float() / temperature).clamp(0, 1)
+    weights = (-scores.detach().float() / temperature).clamp(0, 1)
+    if zero_weight is not None:
+        if zero_weight.shape != weights.shape:
+            raise ValueError("Expected one zero-advantage weight per trajectory")
+        weights = torch.where(scores == 0, zero_weight.detach().float(), weights)
+    return weights
 
 
 def finalize_weight_metrics(metrics: dict) -> None:
@@ -47,17 +54,23 @@ def branch_weight_metrics(batch, temperature: float, coeff: float) -> dict[str, 
     scores = trajectory_advantages(advantages, mask)
     if not scores.isfinite().all() or ((advantages != scores[:, None]) & mask).any():
         raise ValueError("R19 requires a finite constant GRPO advantage across each trajectory's response tokens")
-    weights = negative_advantage_weights(scores, temperature)
+    zero_weight = data.get("zero_adv_branch_weight", None)
+    weights = negative_advantage_weights(scores, temperature, zero_weight)
     matched = data["decision_branch_found"].flatten(1).any(1)
     effective = weights * matched
     groups: dict[object, bool] = {}
     for uid, score, valid in zip(batch.non_tensor_batch["uid"], scores.tolist(), mask.any(1).tolist(), strict=True):
         if valid:
             groups[uid] = groups.get(uid, True) and score == 0
-    return {
+    metrics = {
         "branch/adv_weight_mean": weights.mean().item(),
         "branch/effective_coeff_mean": coeff * effective.mean().item(),
         "branch/active_trajectory_ratio": (effective > 0).float().mean().item(),
         "branch/saturated_weight_ratio": (effective == 1).float().mean().item(),
         "branch/zero_advantage_group_ratio": sum(groups.values()) / max(len(groups), 1),
     }
+    if zero_weight is not None:
+        active = (effective > 0) & (scores == 0)
+        metrics["branch/zero_active_trajectories"] = active.sum().item()
+        metrics["branch/zero_active_groups"] = len(set(batch.non_tensor_batch["uid"][active.cpu().numpy()]))
+    return metrics

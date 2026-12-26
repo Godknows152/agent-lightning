@@ -251,3 +251,28 @@ def test_competing_cache_publishers_cannot_replace_a_complete_pair(tmp_path):
     # A stale or torn pair must not be accepted as a valid policy sample.
     cached_file.write_bytes(source.read_bytes())
     assert cache.get("scunet", original, str(tmp_path)) is None
+
+
+def test_pure_image_rewards_and_stop_gate(tmp_path: Path) -> None:
+    tool = _tool(
+        tmp_path, reward_profile="pure_image_v1", tool_call_cost=0.0, repeat_low_gain_penalty=0.0,
+        prompt_min_stop_tool_calls=1,
+    )
+    _create(tool, tmp_path)
+    for action in ("stop", "invalid"):
+        _, reward, info = asyncio.run(tool.execute("a", {"action": action}))
+        assert reward == 0.0 and info["error"] == "invalid_action"
+    tool._run_action_and_score = AsyncMock(
+        side_effect=[({"output_path": str(tmp_path / "input.png")}, [score] * 5) for score in (3.0, 0.5)]
+    )
+    for expected in (12.0, -10.0):
+        _, reward, info = asyncio.run(tool.execute("a", {"action": "scunet"}))
+        assert reward == info["base_reward"] == pytest.approx(expected)
+        assert info["repeat_penalty"] == info["tool_call_cost"] == 0.0
+    _, reward, info = asyncio.run(tool.execute("a", {"action": "stop"}))
+    assert reward == 0.0 and info["action"] == "stop"
+
+
+def test_pure_image_rejects_residual_costs(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="pure_image_v1"):
+        _tool(tmp_path, reward_profile="pure_image_v1")

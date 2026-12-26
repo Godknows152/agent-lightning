@@ -62,6 +62,7 @@ from verl.trainer.ppo.restoration_action_entropy import (
     tokenize_action_surfaces,
 )
 from verl.trainer.ppo.restoration_behavior import compute_restoration_behavior_metrics
+from verl.trainer.ppo.restoration_dapo import bounded_sample, prepare_tied_groups, restoration_options
 from verl.trainer.ppo.reward import extract_reward
 from verl.trainer.ppo.utils import (
     Role,
@@ -489,6 +490,7 @@ class RayPPOTrainer:
             total_training_steps = self.config.trainer.total_training_steps
 
         self.total_training_steps = total_training_steps
+        self.dapo_budget, self.zero_branch_weight = restoration_options(self.config)
         schedule = self.config.trainer.get("branch_entropy_schedule")
         self.branch_schedule = BranchEntropySchedule(**schedule) if schedule is not None else None
         self.branch_temperature = self.config.actor_rollout_ref.actor.get("branch_entropy_negative_advantage_temperature")
@@ -740,6 +742,17 @@ class RayPPOTrainer:
 
         # Log to each configured logger
         self.validation_generations_logger.log(self.config.trainer.logger, samples, self.global_steps)
+
+    def _generate_replacements(self, rows: list[dict]) -> DataProto:
+        prompts = DataProto.from_single_dict(self.train_dataloader.collate_fn(rows))
+        prompts.meta_info["temperature"] = self.config.actor_rollout_ref.rollout.temperature
+        prompts.non_tensor_batch["uid"] = np.array([str(uuid.uuid4()) for _ in rows], dtype=object)
+        request = self._get_gen_batch(prompts)
+        request.meta_info["global_steps"] = self.global_steps
+        n = self.config.actor_rollout_ref.rollout.n
+        output = self.async_rollout_manager.generate_sequences(request.repeat(repeat_times=n, interleave=True))
+        output.meta_info.pop("timing", None)
+        return prompts.repeat(repeat_times=n, interleave=True).union(output)
 
     def _get_gen_batch(self, batch: DataProto) -> DataProto:
         reward_keys = set({"data_source", "reward_model", "extra_info", "uid"}) & batch.non_tensor_batch.keys()
@@ -1920,12 +1933,20 @@ class RayPPOTrainer:
                         if curr_step_profile:
                             self.async_rollout_manager.start_profile()
                         gen_batch_output = self.async_rollout_manager.generate_sequences(gen_batch_output)
+                        timing_raw.update(gen_batch_output.meta_info.pop("timing"))
+                        if self.dapo_budget:
+                            with marked_timer("dapo_refill", timing_raw, color="red"):
+                                n = self.config.actor_rollout_ref.rollout.n
+                                initial = batch.repeat(repeat_times=n, interleave=True).union(gen_batch_output)
+                                batch, sampling_metrics = bounded_sample(
+                                    initial, self.train_dataset, self._generate_replacements, self.dapo_budget,
+                                    self.config.trainer.restoration_dapo.seed + self.global_steps,
+                                )
+                                metrics.update(sampling_metrics)
+                                del initial, gen_batch_output
                         self.checkpoint_manager.sleep_replicas()
                         if curr_step_profile:
                             self.async_rollout_manager.stop_profile()
-
-                        timing_raw.update(gen_batch_output.meta_info["timing"])
-                        gen_batch_output.meta_info.pop("timing", None)
 
                     if self.config.algorithm.adv_estimator == AdvantageEstimator.REMAX:
                         with marked_timer("gen_max", timing_raw, color="purple"):
@@ -1956,8 +1977,9 @@ class RayPPOTrainer:
 
                             del rm_scores, gen_baseline_batch, gen_baseline_output
                     # repeat to align with repeated responses in rollout
-                    batch = batch.repeat(repeat_times=self.config.actor_rollout_ref.rollout.n, interleave=True)
-                    batch = batch.union(gen_batch_output)
+                    if not self.dapo_budget:
+                        batch = batch.repeat(repeat_times=self.config.actor_rollout_ref.rollout.n, interleave=True)
+                        batch = batch.union(gen_batch_output)
 
                     if "response_mask" not in batch.batch.keys():
                         batch.batch["response_mask"] = compute_response_mask(batch)
@@ -2095,6 +2117,9 @@ class RayPPOTrainer:
                             norm_adv_by_std_in_grpo=norm_adv_by_std_in_grpo,
                             config=self.config.algorithm,
                         )
+
+                        if self.dapo_budget or self.zero_branch_weight:
+                            metrics.update(prepare_tied_groups(batch, self.zero_branch_weight))
 
                         action_rarity_reward_coeff = float(self.config.algorithm.get("action_rarity_reward_coeff", 0.0))
                         if not np.isfinite(action_rarity_reward_coeff) or action_rarity_reward_coeff < 0:

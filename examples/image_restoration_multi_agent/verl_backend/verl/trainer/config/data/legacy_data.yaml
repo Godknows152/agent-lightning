@@ -1,0 +1,101 @@
+# Tokenizer class or path. If null, it will be inferred from the model.
+tokenizer: null
+
+# Whether to use shared memory for data loading.
+use_shm: False
+
+# Training set parquet. Can be a list or a single file.
+train_files: ~/data/rlhf/gsm8k/train.parquet
+
+# Validation parquet. Can be a list or a single file.
+val_files: ~/data/rlhf/gsm8k/test.parquet
+
+# Maximum sample length to be used.
+train_max_samples: -1
+
+# Maximum validation sample length to be used.
+val_max_samples: -1
+
+# The field in the dataset where the prompt is located.
+prompt_key: prompt
+
+# The field used to select the reward function.
+reward_fn_key: data_source
+
+# Maximum prompt length.
+max_prompt_length: 512
+
+# Maximum response length.
+max_response_length: 512
+
+# Batch size sampled for one training iteration.
+train_batch_size: 1024
+
+# Batch size used during validation. Can be null.
+val_batch_size: null
+
+# Tool config used to calculate true prompt length.
+tool_config_path: ${oc.select:actor_rollout_ref.rollout.multi_turn.tool_config_path, null}
+
+# Whether to return the original input_ids without adding chat template.
+return_raw_input_ids: False
+
+# Whether to return the original chat without applying chat template.
+return_raw_chat: True
+
+# Whether to return the full prompt with chat template.
+return_full_prompt: False
+
+# Whether to shuffle the data in the dataloader.
+shuffle: True
+
+# Seed to use when shuffling the data.
+seed: null
+
+# Number of dataloader workers.
+dataloader_num_workers: 8
+
+# Image patch size.
+image_patch_size: 14
+
+# Whether to shuffle the validation set.
+validation_shuffle: False
+
+# Whether to filter overlong prompts.
+filter_overlong_prompts: False
+
+# Number of workers for filtering overlong prompts.
+filter_overlong_prompts_workers: 1
+
+# Truncation mode for overlong prompts.
+truncation: error
+
+# The field in the multi-modal dataset where the image is located.
+image_key: images
+
+# The field in the multi-modal dataset where the video is located.
+video_key: videos
+
+# Whether to trust remote tokenizer/model code.
+trust_remote_code: False
+
+# Optional custom dataset class.
+custom_cls:
+  path: null
+  name: null
+
+# Whether to return multi-modal inputs in the dataset.
+return_multi_modal_inputs: True
+
+# Settings related to data sampler.
+sampler:
+  class_path: null
+  class_name: null
+
+# Data generation configuration for augmenting the dataset.
+datagen:
+  path: null
+  name: null
+
+# Additional kwargs when calling tokenizer.apply_chat_template.
+apply_chat_template_kwargs: {}
